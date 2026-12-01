@@ -38,14 +38,17 @@ export function createApp(db,options={}) {
   const dataset=async id=>{const r=(await db.query('SELECT * FROM datasets WHERE id=$1',[id])).rows[0];if(!r)throw Object.assign(new Error('文件不存在'),{status:404});return r;};
   async function parser(req){
     if(Number(req.get('content-length')||0)>MAX_BYTES)throw new Error('文件不能超过50MB');
-    const stream=parse({bom:true,columns:headers=>headers.map(s=>s.trim().toLowerCase()),delimiter:req.query.delimiter==='tab'?'\t':',',skip_empty_lines:true,max_record_size:1024*1024});
+    const isTsv=req.query.delimiter==='tab';
+    // The supplied TSV shards are literal tab-separated text: quotes inside
+    // queries are data, not CSV escape characters. CSV keeps standard quoting.
+    const stream=parse({bom:true,quote:isTsv?false:'"',columns:headers=>headers.map(s=>{let name=s.trim();if(isTsv&&name.startsWith('"')&&name.endsWith('"'))name=name.slice(1,-1).replaceAll('""','"');return name.trim().toLowerCase();}),delimiter:isTsv?'\t':',',skip_empty_lines:true,max_record_size:1024*1024});
     let bytes=0;req.on('data',chunk=>{bytes+=chunk.length;if(bytes>MAX_BYTES){req.unpipe(stream);stream.destroy(new Error('文件不能超过50MB'));req.resume();}});
     req.on('aborted',()=>stream.destroy(new Error('上传已中断')));req.on('error',e=>stream.destroy(e));return req.pipe(stream);
   }
   app.get('/api/init',async(req,res)=>{
     const [rules,datasets,library,jobs]=await Promise.all([
       db.query('SELECT * FROM rules ORDER BY created_at DESC'),
-      db.query('SELECT * FROM datasets ORDER BY created_at DESC LIMIT 50'),
+      db.query('SELECT * FROM datasets ORDER BY created_at DESC LIMIT 500'),
       db.query('SELECT rule_id,count(*) count,count(*) FILTER(WHERE needs_review) review FROM labels GROUP BY rule_id'),
       db.query('SELECT * FROM jobs ORDER BY created_at DESC LIMIT 50')
     ]);
