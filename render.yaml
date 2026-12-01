@@ -1,0 +1,36 @@
+# Fill OPENAI_API_KEY and ADMIN_PASSWORD in Render's secret fields.
+# The paid database avoids the 30-day expiry of Render's free PostgreSQL.
+services:
+  - type: web
+    name: qq-query-studio
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.16.0
+      - key: DATABASE_URL
+        fromDatabase:
+          name: qq-query-studio-db
+          property: connectionString
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-6.1-terra
+databases:
+  - name: qq-query-studio-db
+    plan: 0.1c-256mb
+    diskSizeGB: 1
+    region: oregon
+    databaseName: query_studio
+    user: query_studio
+    ipAllowList: []
