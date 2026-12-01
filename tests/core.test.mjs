@@ -1,0 +1,95 @@
+import test,{before,after} from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { openDatabase,ruleId,saveLabels } from '../server/db.mjs';
+import { DEFAULT_PROMPT } from '../server/prompt.mjs';
+import { createApp } from '../server/app.mjs';
+import { decodeResults } from '../server/model.mjs';
+import { processJob,pendingItems } from '../server/jobs.mjs';
+import { deterministic,norm,keyOf } from '../server/taxonomy.mjs';
+
+process.env.TEST_DATABASE='1';
+let db,app,agent;const rule=ruleId(DEFAULT_PROMPT);
+before(async()=>{db=await openDatabase('');app=createApp(db,{password:'testing-password',secret:'test-only-long-session-secret-12345'});agent=request.agent(app);await agent.post('/api/login').send({password:'testing-password'}).expect(200);});
+after(async()=>{await db.close();});
+test('所有数据路由需要登录；拒绝跨站写操作',async()=>{await request(app).get('/api/init').expect(401);await request(app).post('/api/login').set('Origin','https://other.example').send({password:'testing-password'}).expect(403);await agent.get('/api/init').expect(200);});
+test('归一化及格式规则保留单字风险词',()=>{assert.equal(norm(' ＱＱ邮箱  '),'qq邮箱');assert.equal(deterministic('qq12345678').l1,'D');assert.equal(deterministic('3751053820）').l1,'D');assert.equal(deterministic('猫').l1,'E');assert.equal(deterministic('黄'),null);assert.equal(deterministic('1234').l1,'X');});
+let dataset;
+test('CSV支持引号、BOM、重复归一化聚合，未标注QV保留在分母',async()=>{
+  const upload=await agent.post(`/api/datasets?rule=${rule}&name=test.csv&reference=1000`).set('Content-Type','text/csv').send('\ufeffquery,search_qv,search_uv,click_qv\n苹果,100,10,40\n"苹果",50,5,20\nＱＱ邮箱,200,30,170\n"猫,狗",20,10,8\nq12345678,10,2,5\n刷量词,50,1,0\n').expect(200);
+  dataset=upload.body.id;assert.equal(upload.body.uniqueRows,5);assert.equal(upload.body.qv,430);
+  await saveLabels(db,rule,[{query_key:'苹果',query:'苹果',l1:'B',l2:'食物饮品',source:'manual'}]);
+  const {body}=await agent.get(`/api/datasets/${dataset}/summary`).expect(200);assert.equal(body.totals.qv,430);assert.equal(Number(body.pending.qv),270);assert.equal(Number(body.groups.find(x=>x.l1==='B').qv),150);
+  const demand=await agent.get(`/api/datasets/${dataset}/summary?scope=demand`).expect(200);assert.equal(demand.body.totals.qv,370);assert.equal(demand.body.excludedQv,60);
+});
+test('已有标签跨文件复用；人工修正不被AI覆盖，保留修改历史',async()=>{
+  await agent.post('/api/library/label').send({rule,query:'苹果',l1:'B',l2:'食物饮品',reason:'人工确认',needs_review:false}).expect(200);
+  const inserted=await saveLabels(db,rule,[{query_key:'苹果',query:'苹果',l1:'C',l2:'未识别名称',source:'ai'}]);assert.equal(inserted,0);
+  const out=await agent.post(`/api/datasets?rule=${rule}&name=again.csv`).set('Content-Type','text/csv').send('query,qv\n苹果,20\n').expect(200);
+  const {body}=await agent.get(`/api/datasets/${out.body.id}/summary`).expect(200);assert.equal(Number(body.pending.qv),0);assert.equal(body.groups[0].l1,'B');
+  assert.equal((await db.query('SELECT count(*) n FROM label_history')).rows[0].n,1);
+});
+test('规则新版本隔离缓存，不混用旧标签',async()=>{
+  const created=await agent.post('/api/rules').send({name:'v2',prompt:DEFAULT_PROMPT+'\n补充测试规则。'}).expect(200);assert.notEqual(created.body.id,rule);
+  const out=await agent.post(`/api/datasets?rule=${created.body.id}&name=new.csv`).set('Content-Type','text/csv').send('query,qv\n苹果,20\n').expect(200);
+  const {body}=await agent.get(`/api/datasets/${out.body.id}/summary`).expect(200);assert.equal(Number(body.pending.qv),20);
+});
+test('TSV导入词库兼容完整一级名称，已有标签跳过',async()=>{
+  const r=await agent.post(`/api/library/import?rule=${rule}&delimiter=tab`).set('Content-Type','text/csv').send('query\tl1\tl2\n苹果\tC 昵称特征较强\t未识别名称\n窗寒雪\tC 昵称特征较强\t未识别名称\n').expect(200);assert.equal(r.body.added,1);assert.equal(r.body.skipped,1);
+  await agent.post('/api/library/label').send({rule,query:'错误',l1:'A1',l2:'不存在分类'}).expect(400);
+});
+test('模型结果严格校验ID一一对应、合法二级、拒绝和截断',()=>{
+  const items=[{row_no:1,query:'苹果',query_key:'苹果'},{row_no:2,query:'南梁',query_key:'南梁'}];
+  const result=rows=>({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify({results:rows})}]}]});
+  const a={id:1,l1:'B',l2:'食物饮品',risk_label:'',needs_review:false,reason:'日常词'},b={id:2,l1:'A8',l2:'含义待确认',risk_label:'',needs_review:true,reason:'确认黑话'};
+  assert.equal(decodeResults(result([b,a]),items)[0].query,'南梁');
+  assert.throws(()=>decodeResults(result([a,a]),items),/重复/);assert.throws(()=>decodeResults(result([a]),items),/数量/);assert.throws(()=>decodeResults(result([a,{...b,l2:'自造类目'}]),items),/非法分类/);assert.throws(()=>decodeResults({status:'incomplete'},items),/未完成/);
+});
+test('实时任务只发送词文本，保存结果后断点续跑，记录用量',async()=>{
+  const oldFetch=globalThis.fetch,oldKey=process.env.OPENAI_API_KEY;process.env.OPENAI_API_KEY='test-only-key';
+  const id='job-test';await db.query("INSERT INTO jobs(id,dataset_id,rule_id,mode,max_queries) VALUES($1,$2,$3,'realtime',100)",[id,dataset,rule]);
+  try{
+    globalThis.fetch=async(url,options)=>{const body=JSON.parse(options.body);const items=JSON.parse(body.input[1].content);assert.equal(Object.keys(items[0]).sort().join(','),'id,query');return Response.json({status:'completed',model:'test',usage:{input_tokens:20,output_tokens:10},output:[{content:[{type:'output_text',text:JSON.stringify({results:items.map(r=>({id:r.id,l1:'C',l2:'未识别名称',risk_label:'',needs_review:true,reason:'测试结果'}))})}]}]});};
+    let j=(await db.query('SELECT * FROM jobs WHERE id=$1',[id])).rows[0];const before=await pendingItems(db,j);assert.ok(before.length>0);await processJob(db,j);
+    j=(await db.query('SELECT * FROM jobs WHERE id=$1',[id])).rows[0];assert.equal(j.processed,before.length);assert.equal(Number(j.input_tokens),20);assert.equal((await pendingItems(db,j)).length,0);await processJob(db,j);assert.equal((await db.query('SELECT status FROM jobs WHERE id=$1',[id])).rows[0].status,'completed');
+  }finally{globalThis.fetch=oldFetch;if(oldKey)process.env.OPENAI_API_KEY=oldKey;else delete process.env.OPENAI_API_KEY;}
+});
+test('导出包含完整分类和规则版本；防护表格公式，缺失指标不补零',async()=>{
+  const x=await agent.post(`/api/datasets?rule=${rule}&name=formula.csv`).set('Content-Type','text/csv').send('query,qv\n=1+1,1\n').expect(200);
+  const r=await agent.get('/api/export?dataset='+x.body.id).expect(200);assert.match(r.text,/rule_version/);assert.match(r.text,/'=1\+1/);assert.match(r.text,/待标注/);
+  const lib=await agent.get('/api/export?rule='+rule).expect(200);assert.match(lib.text,/食物饮品/);
+});
+test('缺少query、负数、错误基数明确失败；无密钥不创建计费任务',async()=>{
+  await agent.post(`/api/datasets?rule=${rule}`).set('Content-Type','text/csv').send('word,qv\na,2\n').expect(400);
+  await agent.post(`/api/datasets?rule=${rule}`).set('Content-Type','text/csv').send('query,qv\n苹果,-1\n').expect(400);
+  await agent.post(`/api/datasets?rule=${rule}&reference=1`).set('Content-Type','text/csv').send('query,qv\n苹果,2\n').expect(400);
+  await agent.post('/api/jobs').send({dataset,mode:'batch'}).expect(503);
+});
+test('缺失UV和点击数不会误判异常或导致入库失败',async()=>{
+  const r=await agent.post(`/api/datasets?rule=${rule}&name=missing.csv`).set('Content-Type','text/csv').send('query,qv,clk\n缺失用户,100,20\n缺失点击,100,\n').expect(200);
+  const items=(await agent.get(`/api/datasets/${r.body.id}/items`).expect(200)).body.rows;
+  assert.ok(items.every(r=>r.anomaly===false&&r.uv===null));
+});
+test('全量批处理提交、结果按ID回收、重启重入不重复覆盖',async()=>{
+  const upload=await agent.post(`/api/datasets?rule=${rule}&name=batch.csv`).set('Content-Type','text/csv').send('query,qv\n批处理词甲,12\n批处理词乙,8\n').expect(200);
+  const jobId='batch-lifecycle-test';await db.query("INSERT INTO jobs(id,dataset_id,rule_id,mode) VALUES($1,$2,$3,'batch')",[jobId,upload.body.id,rule]);
+  const old=globalThis.fetch,key=process.env.OPENAI_API_KEY;process.env.OPENAI_API_KEY='test-only-key';let submitted=0,uploaded=0;
+  try{
+    globalThis.fetch=async(url,options)=>{
+      if(url.endsWith('/files')){uploaded++;return Response.json({id:'file_input'});}
+      if(url.includes('/batches?'))return Response.json({data:[]});
+      if(url.endsWith('/batches')){submitted++;const body=JSON.parse(options.body);assert.equal(body.endpoint,'/v1/responses');assert.equal(body.completion_window,'24h');return Response.json({id:'batch_remote',status:'validating'});}
+      if(url.endsWith('/batches/batch_remote'))return Response.json({id:'batch_remote',status:'completed',output_file_id:'file_output'});
+      if(url.endsWith('/files/file_output/content')){
+        const chunk=(await db.query('SELECT * FROM batch_chunks WHERE job_id=$1',[jobId])).rows[0];
+        const result={custom_id:chunk.custom_id,response:{status_code:200,body:{status:'completed',usage:{input_tokens:100,output_tokens:50},output:[{content:[{type:'output_text',text:JSON.stringify({results:chunk.item_ids.map(id=>({id,l1:'C',l2:'未识别名称',risk_label:'',needs_review:true,reason:'批处理回收'}))})}]}]}}};return new Response(JSON.stringify(result)+'\n');
+      }
+      throw new Error('unexpected '+url);
+    };
+    let j=(await db.query('SELECT * FROM jobs WHERE id=$1',[jobId])).rows[0];await processJob(db,j);assert.equal(uploaded,1);assert.equal(submitted,1);
+    j=(await db.query('SELECT * FROM jobs WHERE id=$1',[jobId])).rows[0];assert.equal(j.remote_id,'batch_remote');await processJob(db,j);
+    const completed=(await db.query('SELECT * FROM jobs WHERE id=$1',[jobId])).rows[0];assert.equal(completed.status,'completed');assert.equal(completed.processed,2);assert.equal(Number(completed.input_tokens),100);
+    await agent.post('/api/library/label').send({rule,query:'批处理词甲',l1:'B',l2:'其他通用名词',reason:'人工改正'}).expect(200);
+    await processJob(db,j);assert.equal((await db.query('SELECT l1 FROM labels WHERE rule_id=$1 AND query_key=$2',[rule,keyOf('批处理词甲')])).rows[0].l1,'B');
+  }finally{globalThis.fetch=old;if(key)process.env.OPENAI_API_KEY=key;else delete process.env.OPENAI_API_KEY;}
+});
