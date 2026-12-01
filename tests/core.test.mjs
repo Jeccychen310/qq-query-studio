@@ -7,6 +7,7 @@ import { createApp } from '../server/app.mjs';
 import { decodeResults } from '../server/model.mjs';
 import { processJob,pendingItems } from '../server/jobs.mjs';
 import { deterministic,norm,keyOf } from '../server/taxonomy.mjs';
+import {mergeFiles} from '../src/upload-utils.mjs';
 
 process.env.TEST_DATABASE='1';
 let db,app,agent;const rule=ruleId(DEFAULT_PROMPT);
@@ -69,6 +70,25 @@ test('缺失UV和点击数不会误判异常或导致入库失败',async()=>{
   const r=await agent.post(`/api/datasets?rule=${rule}&name=missing.csv`).set('Content-Type','text/csv').send('query,qv,clk\n缺失用户,100,20\n缺失点击,100,\n').expect(200);
   const items=(await agent.get(`/api/datasets/${r.body.id}/items`).expect(200)).body.rows;
   assert.ok(items.every(r=>r.anomaly===false&&r.uv===null));
+});
+test('批量TSV合并后只保留一份表头，跨文件同词合并且QV不丢失',async()=>{
+  const merged=await mergeFiles([
+    new File(['\ufeffquery\tsearch_qv\tsearch_uv\tclick_qv\r\n苹果\t10\t2\t1\r\nＱＱ邮箱\t20\t3\t2'],'batch_001.tsv'),
+    new File(['\ufeffQUERY\tSEARCH_QV\tSEARCH_UV\tCLICK_QV\n苹果\t30\t4\t3\nqq邮箱\t40\t5\t4\n'],'batch_002.tsv')
+  ]);
+  const out=await agent.post(`/api/datasets?rule=${rule}&delimiter=tab&name=batch-merged.tsv`).set('Content-Type','text/csv').send(await merged.body.text()).expect(200);
+  assert.equal(out.body.inputRows,4);assert.equal(out.body.uniqueRows,2);assert.equal(out.body.qv,100);
+  const items=(await agent.get(`/api/datasets/${out.body.id}/items`).expect(200)).body.rows;
+  assert.equal(Number(items.find(r=>r.query_key===keyOf('qq邮箱')).qv),60);
+  assert.equal(Number(items.find(r=>r.query_key===keyOf('苹果')).qv),40);
+  const summary=(await agent.get(`/api/datasets/${out.body.id}/summary`).expect(200)).body;
+  assert.equal(summary.totals.qv,100);
+});
+test('TSV搜索词里的未转义引号原样保存，CSV仍按标准引号解析',async()=>{
+  const out=await agent.post(`/api/datasets?rule=${rule}&delimiter=tab&name=literal.tsv`).set('Content-Type','text/csv').send('query\tqv\nBad  "King\t15\n"昵称"\t20\n另一"个名字\t10\n').expect(200);
+  assert.equal(out.body.qv,45);
+  const items=(await agent.get(`/api/datasets/${out.body.id}/items`).expect(200)).body.rows;
+  assert.ok(items.some(r=>r.query==='Bad  "King'));assert.ok(items.some(r=>r.query==='"昵称"'));assert.ok(items.some(r=>r.query==='另一"个名字'));
 });
 test('全量批处理提交、结果按ID回收、重启重入不重复覆盖',async()=>{
   const upload=await agent.post(`/api/datasets?rule=${rule}&name=batch.csv`).set('Content-Type','text/csv').send('query,qv\n批处理词甲,12\n批处理词乙,8\n').expect(200);
