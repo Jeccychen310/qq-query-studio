@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { DEFAULT_PROMPT } from './prompt.mjs';
 import { keyOf } from './taxonomy.mjs';
+import { ensureStudio } from './studio.mjs';
 export const schema = `
 CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS datasets (id TEXT PRIMARY KEY, name TEXT NOT NULL, rule_id TEXT NOT NULL REFERENCES rules(id), state TEXT NOT NULL DEFAULT 'uploading', reference_qv BIGINT, input_rows INTEGER DEFAULT 0, unique_rows INTEGER DEFAULT 0, total_qv BIGINT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now(), error TEXT);
@@ -39,6 +40,7 @@ export async function openDatabase(url = process.env.DATABASE_URL) {
   }
   for(const statement of schema.split(';').map(s=>s.trim()).filter(Boolean)) await db.query(statement);
   await db.query('INSERT INTO rules(id,name,prompt) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[ruleId(DEFAULT_PROMPT),'QQ 搜索分类 · v1',DEFAULT_PROMPT]);
+  await ensureStudio(db);
   return db;
 }
 export async function saveLabels(db, rule, values, overwrite = false) {
