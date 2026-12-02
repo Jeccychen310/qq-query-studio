@@ -1,6 +1,6 @@
 # Query Studio · QQ 搜索分析台
 
-上传 CSV / TSV 搜索词表，复用已标注词库，用 GPT 按自定义规则打标，并按搜索 QV 统计一级和二级分类占比。
+上传 CSV / TSV 搜索词表，复用已标注词库，用 DeepSeek、通义千问或 OpenAI 按自定义规则打标，并按搜索 QV 统计一级和二级分类占比。
 
 ## 功能
 
@@ -9,7 +9,7 @@
 - TSV 按字面制表符分列，搜索词中的双引号原样保留，适配原始56个分片的格式；字段内不应包含制表符或换行。需要带引号包裹的多行字段时请上传标准CSV。
 - 全半角、大小写和空白归一化，重复搜索词合并指标；缺失 QV 按1计，缺失 UV/点击保留空值。
 - 同规则版本的词库自动复用，确定的账号/噪声格式由代码处理。
-- 实时试跑100词；全量通过 OpenAI Batch API 提交，24小时处理窗口，后台回收结果。
+- 实时试跑最多100个新词；DeepSeek全量通过本站后台增量队列逐批处理，Qwen北京/OpenAI可使用24小时折扣Batch，结果自动入库。
 - 可追溯的规则版本、人工修正历史、待审核筛选、词库 CSV 导入导出、结果 CSV 导出。
 - 登录口令保护全部数据接口；模型密钥只存在服务端环境变量。
 
@@ -29,11 +29,11 @@ npm start
 
 ## GitHub 与 Render 部署
 
-仓库：`https://github.com/Jeccychen310/qq-query-studio`（私有）。
+仓库：`https://github.com/Jeccychen310/qq-query-studio`。
 
 `render.yaml` 定义一个 Node Web Service 和一个 PostgreSQL 数据库，均位于 Oregon，与现有 Render 工作空间的服务区域一致。通过 Blueprint 从远端 `main` 分支部署，首次应用计划前请核对资源和费用。
 
-默认 Web 使用免费计算计划。免费服务会休眠，批处理提交到 OpenAI 后不受网页关闭或 Web 休眠影响；结果入库在 Web 运行时进行，下次访问唤醒后会继续回收。若要持续在线，可在明确接受相应费用后改为 `0.5c-512mb`。
+默认 Web 使用免费计算计划。免费服务会休眠。DeepSeek本站后台队列随服务休眠暂停，下次访问唤醒后继续；已提交供应商的远端Batch仍在供应商平台处理，结果入库在本站运行时回收。若要持续在线，可在明确接受相应费用后改为 `0.5c-512mb`。
 
 数据库采用 `0.1c-256mb` 和1GB存储，以持续保留词库。Render 免费数据库有30天到期限制，不适合长期词库。按当前官方标价，此数据库约 $6/月计算 + $0.30/月存储；以 Render 应用计划显示的金额为准。模型费用另计。
 
@@ -42,11 +42,11 @@ npm start
 | 变量 | 说明 |
 |---|---|
 | ADMIN_PASSWORD | 访问口令，至少12字符；不要沿用本地默认值 |
-| OPENAI_API_KEY | 你的模型 API Key |
+| DEEPSEEK_API_KEY | DeepSeek API Key，只在 Render 填写 |
 | SESSION_SECRET | Blueprint 自动生成32字节秘密 |
 | DATABASE_URL | Blueprint 自动引用内部数据库连接串 |
-| OPENAI_MODEL | 默认 `gpt-6.1-terra`，可改为账号可用且支持结构化输出的 GPT 模型 |
-| OPENAI_BASE_URL | 可选，默认 `https://api.openai.com/v1`；兼容平台需要 `/responses`，全量模式还需要 `/files`、`/batches` |
+| MODEL_PROVIDER | 默认 `deepseek`，也支持 `qwen`、`openai` |
+| DEEPSEEK_MODEL | 默认 `deepseek-flash` |
 
 不能提供密钥时，可先部署文件分析/词库功能；打标按钮会清楚显示接口未配置。生产启动仍要求数据库和访问口令。
 
@@ -54,7 +54,7 @@ npm start
 
 1. 在“分类规则”检查初始口径。它基于用户提供的 v3.1 和 AI 打标指南整理；B 按日常语义判断，不依赖4万词词典。
 2. 上传词表，可一次选中56个TSV分片，选择“合并为一份分析”和规则版本。原交付文件/全部分片的全量 QV 基数可填 `8275038`；分别导入时不把同一全量基数套用到各个文件。
-3. 已有标签会直接反映到分析。先试跑100词，人工抽检后选择全量批处理。
+3. 已有标签会直接反映到分析。先试跑100词，人工抽检后选择全量后台增量打标或折扣批处理。
 4. 查看一级/二级分类 QV 占比，在明细中点击搜索词进行人工修正。
 5. 在词库导入已有标注，或导出备份。导入必须包含 `query,l1,l2`，已有标签跳过。
 
@@ -98,4 +98,33 @@ npm run build
 - 月汇总不创建副本，标签在同版本下跨月共享。需要 GPT 打标时选择具体文件，完成后的标签自动出现在月汇总中。
 - 重复上传相同数据仍会累计 QV。一个月有多批增量时只上传新增部分；同月全量快照不要重复导入。
 - 月汇总只有各文件都填写了相同的全量 QV 基数时才展示覆盖率，避免把重复填写的同一个基数相加。UV 跨文件累计，不代表全月去重用户数。
+
 “管理文件月份”也可把选中的文件移出月份归档：文件与标签保留，在“未设置月份”中可再次归档。更换一个月的完整快照时，先上传校验后的新文件，再把旧快照移出归档，避免 QV 重复累计。
+
+
+## 低成本模型与整体词库
+
+默认供应商为 DeepSeek，模型 `deepseek-flash`。在 Render Environment 中设置：
+
+| 变量 | DeepSeek 默认值 | 切换通义千问时 |
+|---|---|---|
+| MODEL_PROVIDER | deepseek | qwen |
+| DEEPSEEK_API_KEY | DeepSeek 密钥，只填 Render | 不使用 |
+| DEEPSEEK_MODEL | deepseek-flash | 不使用 |
+| DASHSCOPE_API_KEY | 不使用 | 阿里云对应地域密钥，只填 Render |
+| QWEN_MODEL | 不使用 | qwen4-max |
+| QWEN_BASE_URL | 不使用 | https://dashscope.aliyuncs.com/compatible-mode/v1（北京） |
+
+国际千问账号需将 QWEN_BASE_URL 改为该账号地域的官方兼容地址；地域与 Key 必须一致。`MODEL_PROVIDER=openai` 仍支持旧的 OPENAI_API_KEY、OPENAI_MODEL、OPENAI_BASE_URL。平台之间不自动回退，避免缺少新平台密钥时继续产生 GPT 费用。
+
+Blueprint 将 MODEL_PROVIDER=deepseek、DEEPSEEK_MODEL=deepseek-flash 作为默认配置，密钥仅在 Dashboard 输入。已有服务新增 sync:false 变量不会再次弹出密钥收集，需在 Environment 手动新增 DEEPSEEK_API_KEY。Blueprint 未列出的现有 OpenAI 密钥会保留，供历史已提交任务回收使用。若长期改用 Qwen，应同步修改 render.yaml 的 MODEL_PROVIDER，避免后续 Blueprint 同步覆盖 Dashboard 的供应商选择。
+
+- 相同规则版本下，所有月份、所有文件、所有供应商共享同一 `(rule_id,query_key)` 标签库。模型成功返回后，标签与任务进度在同一数据库事务保存；下一次上传或启动任务直接跳过已标注词。
+- 切换模型不会改变规则版本，也不会清空或覆盖历史 GPT 标签。人工修正优先保留，AI 不覆盖已有标签。
+- 任务提交前和处理每批前都检查词库；数据库领取表防止并行文件重复提交同一新词。其他任务等待已有任务的结果，失败任务释放领取资格。已提交的远端Batch在回收完成前保留领取记录。
+- DeepSeek/Qwen显式关闭深度思考。DeepSeek输出使用固定6项数组 `[id,l1,l2,risk_label,needs_review,reason]`，压缩重复字段名，说明最多16字；服务端仍严格验证ID、分类、字段类型和完整性，异常结果不写标签。
+- 每批最多100个新词。DeepSeek及不支持Batch的千问地域使用后台逐批队列，可以暂停/继续；Render免费Web休眠期间本地队列暂停，下次唤醒后继续。北京Qwen和OpenAI可选24小时折扣Batch。
+- 每个任务保存供应商、模型和接口地址快照，凭据仍只从服务端环境变量读取。更改默认供应商不会把已提交的历史Batch发到错误平台。
+- 保持相同分类规则即可持续复用。真正修改分类口径会产生新版本，不会静默套用旧分类；不同版本可以在词库中分别查看和导出。
+
+真实连通性需要配置新平台Key后做少量试跑。自动测试模拟模型响应，不消耗API额度。开源模型的托管API依然按平台规则计费。
