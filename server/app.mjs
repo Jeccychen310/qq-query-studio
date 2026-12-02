@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { TAXONOMY,norm,keyOf,deterministic,validateLabel } from './taxonomy.mjs';
 import { ruleId,saveLabels } from './db.mjs';
 import { apiJson,modelName,modelConfig,publicModelConfig } from './model.mjs';
+import { registerTrialRoutes } from './prompt-trials.mjs';
 
 const validMonth=value=>typeof value==='string'&&/^(20\d{2})-(0[1-9]|1[0-2])$/.test(value);
 const MAX_BYTES=50*1024*1024;
@@ -208,6 +209,7 @@ export function createApp(db,options={}) {
       after=rows.at(-1).query_key;
     }res.end();
   });
+  registerTrialRoutes(app,db);
   if(options.staticDir)app.use(express.static(options.staticDir));
   app.get('/{*splat}',(req,res)=>options.staticDir?res.sendFile(options.staticDir+'/index.html'):res.status(404).end());
   app.use((err,req,res,next)=>{if(res.headersSent)return next(err);const status=err.status||400;res.status(status).json({error:status>=500?'服务暂时不可用，请稍后重试':String(err.message||'操作失败').slice(0,700)});});
