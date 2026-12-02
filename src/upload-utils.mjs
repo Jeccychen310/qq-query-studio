@@ -56,8 +56,14 @@ export async function mergeFiles(files, onPrepared = () => {}) {
       throw new Error(`${file.name}：列名或顺序与第一个文件不同，请选择“分别导入”`);
     }
     columns ||= header.fields;
-    const body = file.slice(header.bodyOffset);
-    parts.push(body, '\n'); sizes.push(body.size + 1);
+    const size = file.size - header.bodyOffset;
+    if (sizes.reduce((n,s)=>n+s,0)+size+1+new TextEncoder().encode(columns.join(delimiter)+'\n').length > MAX_FILE_BYTES) {
+      throw new Error('合并后文件超过 50 MB，请选择“分别导入”或减少文件数量');
+    }
+    // Snapshot each shard into an independent byte buffer before combining,
+    // so file-backed Blob slices do not share a backing read during upload.
+    const body = new Uint8Array(await file.slice(header.bodyOffset).arrayBuffer()).slice();
+    parts.push(body, '\n'); sizes.push(body.byteLength + 1);
     onPrepared(i);
   }
   const quote = s => /["\r\n,\t]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s;
