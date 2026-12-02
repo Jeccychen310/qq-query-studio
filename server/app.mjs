@@ -8,6 +8,7 @@ import { TAXONOMY,norm,keyOf,deterministic,validateLabel } from './taxonomy.mjs'
 import { ruleId,saveLabels } from './db.mjs';
 import { apiJson,modelName } from './model.mjs';
 
+const validMonth=value=>typeof value==='string'&&/^(20\d{2})-(0[1-9]|1[0-2])$/.test(value);
 const MAX_BYTES=50*1024*1024;
 const safeEqual=(a,b)=>timingSafeEqual(createHash('sha256').update(a).digest(),createHash('sha256').update(b).digest());
 const num=(value,name,optional=false)=>{
@@ -35,7 +36,27 @@ export function createApp(db,options={}) {
   });
   app.post('/api/logout',(req,res)=>{res.clearCookie('qs_session',{path:'/'});res.json({ok:true});});
   app.use('/api',(req,res,next)=>{res.set('Cache-Control','no-store');if(!authed(req))return res.status(401).json({error:'请先登录'});next();});
-  const dataset=async id=>{const r=(await db.query('SELECT * FROM datasets WHERE id=$1',[id])).rows[0];if(!r)throw Object.assign(new Error('文件不存在'),{status:404});return r;};
+  const dataset=async id=>{
+    if(id.startsWith('month:')){
+      const [,month,rule,...rest]=id.split(':');if(!validMonth(month)||!rule||rest.length)throw new Error('月份或规则版本不正确');
+      const meta=(await db.query(`SELECT count(*) file_count,COALESCE(sum(input_rows),0) input_rows,COALESCE(sum(total_qv),0) total_qv,CASE WHEN count(reference_qv)=count(*) AND count(DISTINCT reference_qv)=1 THEN max(reference_qv) ELSE NULL END reference_qv FROM datasets WHERE data_month=$1 AND rule_id=$2 AND state='ready'`,[month,rule])).rows[0];
+      if(!Number(meta.file_count))throw Object.assign(new Error('该月没有此规则版本的可用文件'),{status:404});
+      const unique=(await db.query(`SELECT count(DISTINCT i.query_key) n FROM items i JOIN datasets d ON d.id=i.dataset_id WHERE d.data_month=$1 AND d.rule_id=$2 AND d.state='ready'`,[month,rule])).rows[0];
+      return {...meta,id,name:month+' 月汇总',data_month:month,rule_id:rule,state:'ready',unique_rows:Number(unique.n),monthly:true};
+    }
+    const r=(await db.query('SELECT * FROM datasets WHERE id=$1',[id])).rows[0];if(!r)throw Object.assign(new Error('文件不存在'),{status:404});return r;
+  };
+  // Monthly views aggregate existing files without copying rows or double-counting
+  // normalized words. Rule versions remain separate throughout the analysis.
+  const itemPrefix=d=>!d.monthly?'':`WITH grouped AS (
+    SELECT i.query_key,min(i.row_no) row_no,min(i.query) query,sum(i.qv)::bigint qv,
+      CASE WHEN count(i.uv)=count(*) THEN sum(i.uv)::bigint END uv,
+      CASE WHEN count(i.clk)=count(*) THEN sum(i.clk)::bigint END clk,
+      CASE WHEN count(i.click_uv)=count(*) THEN sum(i.click_uv)::bigint END click_uv
+    FROM items i JOIN datasets d ON d.id=i.dataset_id
+    WHERE d.data_month=split_part($1,':',2) AND d.rule_id=$2 AND d.state='ready' GROUP BY i.query_key
+  ), month_items AS (SELECT $1::text dataset_id,*,COALESCE((uv=1 AND qv>=50 AND clk IS NOT NULL AND clk::numeric/NULLIF(qv,0)<0.1),false) anomaly FROM grouped) `;
+  const itemTable=d=>d.monthly?'month_items':'items';
   async function parser(req){
     if(Number(req.get('content-length')||0)>MAX_BYTES)throw new Error('文件不能超过50MB');
     const isTsv=req.query.delimiter==='tab';
@@ -59,10 +80,22 @@ export function createApp(db,options={}) {
     if(prompt.length<80||prompt.length>30000)throw new Error('分类规则需要80至30000个字符');const id=ruleId(prompt);
     await db.query('INSERT INTO rules(id,name,prompt) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[id,name,prompt]);res.json({id});
   });
-  app.post('/api/datasets',async(req,res)=>{
+  app.post('/api/datasets/month',async(req,res)=>{
+    const {ids,month}=req.body;
+    if(!validMonth(month))throw new Error('请选择有效的数据月份（YYYY-MM）');
+    if(!Array.isArray(ids)||!ids.length||ids.length>500||ids.some(id=>typeof id!=='string'))throw new Error('请选择需要归档的文件');
+    const unique=[...new Set(ids)];
+    await db.transaction(async tx=>{
+      const found=(await tx.query('SELECT id FROM datasets WHERE id=ANY($1::text[])', [unique])).rows;
+      if(found.length!==unique.length)throw new Error('部分文件不存在，请刷新列表');
+      await tx.query('UPDATE datasets SET data_month=$2 WHERE id=ANY($1::text[])',[unique,month]);
+    });res.json({updated:unique.length,month});
+  });
+  app.post('/api/datasets',async(req,res)=>{ 
     const rule=String(req.query.rule||'');if(!(await db.query('SELECT id FROM rules WHERE id=$1',[rule])).rows.length)throw new Error('请先选择规则版本');
     const name=String(req.query.name||'未命名文件.csv').slice(0,180);const reference=req.query.reference?num(req.query.reference,'全量QV'):null;const id=randomUUID();
-    await db.query('INSERT INTO datasets(id,name,rule_id,reference_qv) VALUES($1,$2,$3,$4)',[id,name,rule,reference]);
+    const month=req.query.month||null;if(month!==null&&!validMonth(month))throw new Error('请选择有效的数据月份（YYYY-MM）');
+    await db.query('INSERT INTO datasets(id,name,rule_id,reference_qv,data_month) VALUES($1,$2,$3,$4,$5)',[id,name,rule,reference,month]);
     let inputRows=0;let buffer=new Map(),known=new Map();
     async function flush(){
       if(!buffer.size)return;
@@ -97,8 +130,8 @@ export function createApp(db,options={}) {
   app.get('/api/datasets/:id/summary',async(req,res)=>{
     const d=await dataset(req.params.id);const demand=req.query.scope==='demand';
     const where=demand?"AND NOT i.anomaly AND COALESCE(l.l1,'') NOT IN ('D','X')":'';
-    const groups=(await db.query(`SELECT COALESCE(l.l1,'pending') l1,count(*) count,COALESCE(sum(i.qv),0) qv,count(*) FILTER(WHERE l.needs_review) review FROM items i LEFT JOIN labels l ON l.query_key=i.query_key AND l.rule_id=$2 WHERE i.dataset_id=$1 ${where} GROUP BY l.l1`,[d.id,d.rule_id])).rows;
-    const secondary=(await db.query(`SELECT l.l1,l.l2,count(*) count,COALESCE(sum(i.qv),0) qv FROM items i JOIN labels l ON l.query_key=i.query_key AND l.rule_id=$2 WHERE i.dataset_id=$1 ${where} GROUP BY l.l1,l.l2 ORDER BY sum(i.qv) DESC`,[d.id,d.rule_id])).rows;
+    const groups=(await db.query(itemPrefix(d)+`SELECT COALESCE(l.l1,'pending') l1,count(*) count,COALESCE(sum(i.qv),0) qv,count(*) FILTER(WHERE l.needs_review) review FROM ${itemTable(d)} i LEFT JOIN labels l ON l.query_key=i.query_key AND l.rule_id=$2 WHERE i.dataset_id=$1 ${where} GROUP BY l.l1`,[d.id,d.rule_id])).rows;
+    const secondary=(await db.query(itemPrefix(d)+`SELECT l.l1,l.l2,count(*) count,COALESCE(sum(i.qv),0) qv FROM ${itemTable(d)} i JOIN labels l ON l.query_key=i.query_key AND l.rule_id=$2 WHERE i.dataset_id=$1 ${where} GROUP BY l.l1,l.l2 ORDER BY sum(i.qv) DESC`,[d.id,d.rule_id])).rows;
     const totals=groups.reduce((a,g)=>({qv:a.qv+Number(g.qv),count:a.count+Number(g.count)}),{qv:0,count:0});
     const pending=groups.find(g=>g.l1==='pending')||{count:0,qv:0};
     res.json({dataset:d,groups,secondary,totals,pending,excludedQv:Number(d.total_qv)-totals.qv});
@@ -108,10 +141,10 @@ export function createApp(db,options={}) {
     if(req.query.q){args.push('%'+String(req.query.q).slice(0,100)+'%');where+=` AND i.query ILIKE $${args.length}`;}
     if(req.query.l1){args.push(req.query.l1);where+=` AND COALESCE(l.l1,'pending')=$${args.length}`;}
     if(req.query.review==='1')where+=' AND l.needs_review=true';
-    const from=`FROM items i LEFT JOIN labels l ON l.rule_id=$2 AND l.query_key=i.query_key WHERE i.dataset_id=$1 ${where}`;
-    const total=(await db.query('SELECT count(*) count '+from,args)).rows[0].count;
+    const from=`FROM ${itemTable(d)} i LEFT JOIN labels l ON l.rule_id=$2 AND l.query_key=i.query_key WHERE i.dataset_id=$1 ${where}`;
+    const total=(await db.query(itemPrefix(d)+'SELECT count(*) count '+from,args)).rows[0].count;
     const offset=Math.min(1000000,Math.max(0,Number(req.query.offset)||0));args.push(offset);
-    const rows=(await db.query(`SELECT i.*,l.l1,l.l2,l.risk_label,l.needs_review,l.reason,l.source,l.model ${from} ORDER BY i.qv DESC,i.row_no LIMIT 50 OFFSET $${args.length}`,args)).rows;res.json({rows,total:Number(total)});
+    const rows=(await db.query(itemPrefix(d)+`SELECT i.*,l.l1,l.l2,l.risk_label,l.needs_review,l.reason,l.source,l.model ${from} ORDER BY i.qv DESC,i.row_no LIMIT 50 OFFSET $${args.length}`,args)).rows;res.json({rows,total:Number(total)});
   });
   app.get('/api/library',async(req,res)=>{
     const args=[String(req.query.rule||'')];let where='rule_id=$1';
@@ -143,7 +176,7 @@ export function createApp(db,options={}) {
   });
   app.post('/api/jobs',async(req,res)=>{
     if(!process.env.OPENAI_API_KEY)return res.status(503).json({error:'尚未配置 OPENAI_API_KEY；请到 Render 环境变量中设置后重新部署。'});
-    const d=await dataset(req.body.dataset);if(d.state!=='ready')throw new Error('文件尚未上传完成');
+    const d=await dataset(req.body.dataset);if(d.monthly)throw new Error('请在文件选择框中选择具体文件，再启动打标；结果会自动同步月汇总');if(d.state!=='ready')throw new Error('文件尚未上传完成');
     const mode=req.body.mode==='batch'?'batch':'realtime';const max=mode==='realtime'?Math.min(10000,Math.max(1,num(req.body.limit||100,'试跑条数'))):null;const id=randomUUID();
     try{await db.query('INSERT INTO jobs(id,dataset_id,rule_id,mode,max_queries) VALUES($1,$2,$3,$4,$5)',[id,d.id,d.rule_id,mode,max]);}catch(e){if(e.code==='23505')throw new Error('这个文件已有进行中的任务，请先完成或取消');throw e;}res.json({id});
   });
@@ -161,13 +194,13 @@ export function createApp(db,options={}) {
   app.get('/api/export',async(req,res)=>{
     const d=req.query.dataset?await dataset(String(req.query.dataset)):null;const rule=d?d.rule_id:String(req.query.rule||'');
     res.set({'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="${d?'query-results':'label-library'}.csv"`});res.write('\ufeff');
-    res.write(rowCsv(d?['query','search_qv','search_uv','click_qv','click_uv','l1','l2','risk_label','needs_review','reason','source','model','rule_version','is_anomaly']:['query','l1','l2','risk_label','needs_review','reason','source','model','rule_version']));
+    res.write(rowCsv(d?['query','search_qv','search_uv','click_qv','click_uv','l1','l2','risk_label','needs_review','reason','source','model','rule_version','is_anomaly','data_month']:['query','l1','l2','risk_label','needs_review','reason','source','model','rule_version']));
     let after='';
     for(;;){
       if(req.destroyed)break;
-      const rows=d?(await db.query(`SELECT i.*,l.l1,l.l2,l.risk_label,l.needs_review,l.reason,l.source,l.model FROM items i LEFT JOIN labels l ON l.rule_id=$2 AND l.query_key=i.query_key WHERE i.dataset_id=$1 AND i.query_key>$3 ORDER BY i.query_key LIMIT 2000`,[d.id,rule,after])).rows:(await db.query('SELECT * FROM labels WHERE rule_id=$1 AND query_key>$2 ORDER BY query_key LIMIT 2000',[rule,after])).rows;
+      const rows=d?(await db.query(itemPrefix(d)+`SELECT i.*,l.l1,l.l2,l.risk_label,l.needs_review,l.reason,l.source,l.model FROM ${itemTable(d)} i LEFT JOIN labels l ON l.rule_id=$2 AND l.query_key=i.query_key WHERE i.dataset_id=$1 AND i.query_key>$3 ORDER BY i.query_key LIMIT 2000`,[d.id,rule,after])).rows:(await db.query('SELECT * FROM labels WHERE rule_id=$1 AND query_key>$2 ORDER BY query_key LIMIT 2000',[rule,after])).rows;
       if(!rows.length)break;
-      for(const r of rows){const label=r.l1?`${r.l1} ${TAXONOMY[r.l1].name}`:'待标注';const values=d?[r.query,r.qv,r.uv,r.clk,r.click_uv,label,r.l2,r.risk_label,r.needs_review,r.reason,r.source,r.model,rule,r.anomaly]:[r.query,label,r.l2,r.risk_label,r.needs_review,r.reason,r.source,r.model,rule];if(!res.write(rowCsv(values)))await once(res,'drain');}
+      for(const r of rows){const label=r.l1?`${r.l1} ${TAXONOMY[r.l1].name}`:'待标注';const values=d?[r.query,r.qv,r.uv,r.clk,r.click_uv,label,r.l2,r.risk_label,r.needs_review,r.reason,r.source,r.model,rule,r.anomaly,d.data_month]:[r.query,label,r.l2,r.risk_label,r.needs_review,r.reason,r.source,r.model,rule];if(!res.write(rowCsv(values)))await once(res,'drain');}
       after=rows.at(-1).query_key;
     }res.end();
   });

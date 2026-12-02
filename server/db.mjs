@@ -5,6 +5,8 @@ import { keyOf } from './taxonomy.mjs';
 export const schema = `
 CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS datasets (id TEXT PRIMARY KEY, name TEXT NOT NULL, rule_id TEXT NOT NULL REFERENCES rules(id), state TEXT NOT NULL DEFAULT 'uploading', reference_qv BIGINT, input_rows INTEGER DEFAULT 0, unique_rows INTEGER DEFAULT 0, total_qv BIGINT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now(), error TEXT);
+ALTER TABLE datasets ADD COLUMN IF NOT EXISTS data_month TEXT;
+CREATE INDEX IF NOT EXISTS datasets_month ON datasets(data_month,rule_id) WHERE state='ready';
 CREATE TABLE IF NOT EXISTS items (dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE, query_key TEXT NOT NULL, row_no INTEGER NOT NULL, query TEXT NOT NULL, qv BIGINT NOT NULL, uv BIGINT, clk BIGINT, click_uv BIGINT, anomaly BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY(dataset_id,query_key));
 CREATE UNIQUE INDEX IF NOT EXISTS items_row ON items(dataset_id,row_no);
 CREATE INDEX IF NOT EXISTS items_qv ON items(dataset_id,qv DESC);
