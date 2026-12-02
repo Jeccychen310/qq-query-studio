@@ -6,7 +6,7 @@ import { parse } from 'csv-parse';
 import { once } from 'node:events';
 import { TAXONOMY,norm,keyOf,deterministic,validateLabel } from './taxonomy.mjs';
 import { ruleId,saveLabels } from './db.mjs';
-import { apiJson,modelName } from './model.mjs';
+import { apiJson,modelName,modelConfig,publicModelConfig } from './model.mjs';
 
 const validMonth=value=>typeof value==='string'&&/^(20\d{2})-(0[1-9]|1[0-2])$/.test(value);
 const MAX_BYTES=50*1024*1024;
@@ -73,7 +73,7 @@ export function createApp(db,options={}) {
       db.query('SELECT rule_id,count(*) count,count(*) FILTER(WHERE needs_review) review FROM labels GROUP BY rule_id'),
       db.query('SELECT * FROM jobs ORDER BY created_at DESC LIMIT 50')
     ]);
-    res.json({rules:rules.rows,datasets:datasets.rows,library:library.rows,jobs:jobs.rows,taxonomy:TAXONOMY,model:modelName(),apiConfigured:!!process.env.OPENAI_API_KEY});
+    res.json({rules:rules.rows,datasets:datasets.rows,library:library.rows,jobs:jobs.rows,taxonomy:TAXONOMY,model:modelName(),modelConfig:publicModelConfig(),apiConfigured:publicModelConfig().configured});
   });
   app.post('/api/rules',async(req,res)=>{
     const prompt=String(req.body.prompt||'').trim(),name=String(req.body.name||'自定义规则').trim().slice(0,80);
@@ -175,10 +175,14 @@ export function createApp(db,options={}) {
     await db.transaction(async tx=>{const before=(await tx.query('SELECT * FROM labels WHERE rule_id=$1 AND query_key=$2',[rule,key])).rows[0];await saveLabels(tx,rule,[value],true);await tx.query('INSERT INTO label_history(rule_id,query_key,before_label,after_label) VALUES($1,$2,$3::jsonb,$4::jsonb)',[rule,key,before?JSON.stringify(before):null,JSON.stringify(value)]);});res.json({ok:true});
   });
   app.post('/api/jobs',async(req,res)=>{
-    if(!process.env.OPENAI_API_KEY)return res.status(503).json({error:'尚未配置 OPENAI_API_KEY；请到 Render 环境变量中设置后重新部署。'});
+    const config=modelConfig();
     const d=await dataset(req.body.dataset);if(d.monthly)throw new Error('请在文件选择框中选择具体文件，再启动打标；结果会自动同步月汇总');if(d.state!=='ready')throw new Error('文件尚未上传完成');
-    const mode=req.body.mode==='batch'?'batch':'realtime';const max=mode==='realtime'?Math.min(10000,Math.max(1,num(req.body.limit||100,'试跑条数'))):null;const id=randomUUID();
-    try{await db.query('INSERT INTO jobs(id,dataset_id,rule_id,mode,max_queries) VALUES($1,$2,$3,$4,$5)',[id,d.id,d.rule_id,mode,max]);}catch(e){if(e.code==='23505')throw new Error('这个文件已有进行中的任务，请先完成或取消');throw e;}res.json({id});
+    const missing=(await db.query(`SELECT count(*) n FROM items i LEFT JOIN labels l ON l.query_key=i.query_key AND l.rule_id=$2 WHERE i.dataset_id=$1 AND l.query_key IS NULL`,[d.id,d.rule_id])).rows[0];
+    if(!Number(missing.n))return res.json({id:null,reused:true,message:'所有词已有同规则标签，已直接复用，无需调用模型'});
+    if(!config.key)return res.status(503).json({error:`尚未配置 ${config.keyName}；请到 Render 环境变量中设置后重新部署。`});
+    const full=['batch','all'].includes(req.body.mode),mode=full&&config.batch&&req.body.mode==='batch'?'batch':'realtime';
+    const max=full?null:Math.min(10000,Math.max(1,num(req.body.limit||100,'试跑条数'))),id=randomUUID();
+    try{await db.query('INSERT INTO jobs(id,dataset_id,rule_id,mode,max_queries,provider,model,api_base) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[id,d.id,d.rule_id,mode,max,config.provider,config.model,config.base]);}catch(e){if(e.code==='23505')throw new Error('这个文件已有进行中的任务，请先完成或取消');throw e;}res.json({id,provider:config.provider,model:config.model,mode,pending:Number(missing.n)});
   });
   app.post('/api/jobs/:id/action',async(req,res)=>{
     const j=(await db.query('SELECT * FROM jobs WHERE id=$1',[req.params.id])).rows[0];if(!j)throw new Error('任务不存在');
@@ -187,7 +191,7 @@ export function createApp(db,options={}) {
     else if(action==='resume'&&j.status==='paused')await db.query("UPDATE jobs SET status='queued',next_run=now(),updated_at=now() WHERE id=$1",[j.id]);
     else if(action==='cancel'&&['queued','running','paused'].includes(j.status)){
       if(j.lease_until&&new Date(j.lease_until)>new Date()&&!j.remote_id)throw new Error('当前批次正在提交，请稍后重试取消。');
-      if(j.remote_id){await apiJson(`/batches/${encodeURIComponent(j.remote_id)}/cancel`,{});await db.query("UPDATE jobs SET status='cancelling',next_run=now(),updated_at=now() WHERE id=$1",[j.id]);}
+      if(j.remote_id){await apiJson(`/batches/${encodeURIComponent(j.remote_id)}/cancel`,{},{},modelConfig(j));await db.query("UPDATE jobs SET status='cancelling',next_run=now(),updated_at=now() WHERE id=$1",[j.id]);}
       else await db.query("UPDATE jobs SET status='cancelled',updated_at=now() WHERE id=$1",[j.id]);
     }else throw new Error('当前任务状态不支持此操作');res.json({ok:true});
   });
