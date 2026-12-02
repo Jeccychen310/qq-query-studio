@@ -8,6 +8,7 @@ import { TAXONOMY,norm,keyOf,deterministic,validateLabel } from './taxonomy.mjs'
 import { ruleId,saveLabels } from './db.mjs';
 import { apiJson,modelName,modelConfig,publicModelConfig } from './model.mjs';
 import { registerTrialRoutes } from './prompt-trials.mjs';
+import { registerStudioRoutes } from './studio.mjs';
 
 const validMonth=value=>typeof value==='string'&&/^(20\d{2})-(0[1-9]|1[0-2])$/.test(value);
 const MAX_BYTES=50*1024*1024;
@@ -37,6 +38,7 @@ export function createApp(db,options={}) {
   });
   app.post('/api/logout',(req,res)=>{res.clearCookie('qs_session',{path:'/'});res.json({ok:true});});
   app.use('/api',(req,res,next)=>{res.set('Cache-Control','no-store');if(!authed(req))return res.status(401).json({error:'请先登录'});next();});
+  registerStudioRoutes(app,db,options);
   const dataset=async id=>{
     if(id.startsWith('month:')){
       const [,month,rule,...rest]=id.split(':');if(!validMonth(month)||!rule||rest.length)throw new Error('月份或规则版本不正确');
