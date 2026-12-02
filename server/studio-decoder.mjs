@@ -5,7 +5,7 @@ import {norm} from './taxonomy.mjs';
 // Recover individual bad rows without discarding good labels or repeatedly
 // billing the same word. Structural failures with no identifiable input still
 // stop the job, with the response retained for inspection/recovery.
-export function decodeStudioBatch(text,inputs){
+export function decodeStudioBatch(text,inputs,extraSubtypes=[]){
   if(typeof text!=='string'||!text.trim())throw new Error('模型未返回可用内容；本批响应已保存，请检查接口或Prompt后继续');
   const clean=text.trim().replace(/^```(?:tsv|text)?\s*\n/i,'').replace(/\n```\s*$/,'');
   const lines=parse(clean,{bom:true,delimiter:'\t',quote:false,relax_column_count:true,skip_empty_lines:true});
@@ -21,7 +21,10 @@ export function decodeStudioBatch(text,inputs){
       if(cells.length!==8)throw new Error(`模型字段数应为8列，实际${cells.length}列`);
       if(cells[0]!==input.query)issues.push('模型改写了query，已按规范化文本匹配原词');
       const normalized=[input.query,...cells.slice(1)];
+      const custom=cells[4]==='A8'&&extraSubtypes.includes(cells[5]);
+      if(custom)normalized[5]='含义待确认';
       label=decodeTrial(FIELDS.join('\t')+'\n'+normalized.join('\t'),[input])[0];
+      if(custom&&label.category==='A8')label.category_l2=cells[5];
       issues.push(...label.validation_issues);
       if(label.category==='A8'&&label.is_slang!=='Y')issues.push('A8分类与黑话标记不一致，需人工确认');
       if(Number(input.search_uv)>Number(input.search_qv))issues.push('源数据搜索UV大于QV，需人工核查');
