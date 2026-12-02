@@ -1,4 +1,4 @@
-# Fill OPENAI_API_KEY and ADMIN_PASSWORD in Render's secret fields.
+# Fill DEEPSEEK_API_KEY and ADMIN_PASSWORD in Render's secret fields.
 # The paid database avoids the 30-day expiry of Render's free PostgreSQL.
 services:
   - type: web
@@ -22,10 +22,12 @@ services:
         generateValue: true
       - key: ADMIN_PASSWORD
         sync: false
-      - key: OPENAI_API_KEY
+      - key: MODEL_PROVIDER
+        value: deepseek
+      - key: DEEPSEEK_MODEL
+        value: deepseek-flash
+      - key: DEEPSEEK_API_KEY
         sync: false
-      - key: OPENAI_MODEL
-        value: gpt-6.1-terra
 databases:
   - name: qq-query-studio-db
     plan: 0.1c-256mb
