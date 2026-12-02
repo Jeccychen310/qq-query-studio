@@ -82,7 +82,7 @@ export function createApp(db,options={}) {
   });
   app.post('/api/datasets/month',async(req,res)=>{
     const {ids,month}=req.body;
-    if(!validMonth(month))throw new Error('请选择有效的数据月份（YYYY-MM）');
+    if(month!==null&&!validMonth(month))throw new Error('请选择有效的数据月份（YYYY-MM）');
     if(!Array.isArray(ids)||!ids.length||ids.length>500||ids.some(id=>typeof id!=='string'))throw new Error('请选择需要归档的文件');
     const unique=[...new Set(ids)];
     await db.transaction(async tx=>{
