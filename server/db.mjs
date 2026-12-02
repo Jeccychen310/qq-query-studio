@@ -14,6 +14,11 @@ CREATE TABLE IF NOT EXISTS labels (rule_id TEXT NOT NULL REFERENCES rules(id), q
 CREATE INDEX IF NOT EXISTS labels_review ON labels(rule_id,needs_review);
 CREATE TABLE IF NOT EXISTS label_history (id BIGSERIAL PRIMARY KEY, rule_id TEXT NOT NULL, query_key TEXT NOT NULL, before_label JSONB, after_label JSONB NOT NULL, created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE, rule_id TEXT NOT NULL REFERENCES rules(id), mode TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', max_queries INTEGER, processed INTEGER NOT NULL DEFAULT 0, input_tokens BIGINT NOT NULL DEFAULT 0, output_tokens BIGINT NOT NULL DEFAULT 0, input_file_id TEXT, remote_id TEXT, remote_status TEXT, error TEXT, lease_until TIMESTAMPTZ, next_run TIMESTAMPTZ DEFAULT now(), created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now());
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'openai';
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS model TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS api_base TEXT;
+CREATE TABLE IF NOT EXISTS label_claims (rule_id TEXT NOT NULL REFERENCES rules(id), query_key TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, created_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(rule_id,query_key));
+CREATE INDEX IF NOT EXISTS label_claims_job ON label_claims(job_id);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_job ON jobs(dataset_id) WHERE status IN ('queued','running','paused','cancelling');
 CREATE TABLE IF NOT EXISTS batch_chunks (job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, custom_id TEXT NOT NULL, item_ids JSONB NOT NULL, status TEXT DEFAULT 'pending', error TEXT, input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0, processed INTEGER DEFAULT 0, PRIMARY KEY(job_id,custom_id));
 `;
