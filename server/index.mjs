@@ -14,5 +14,5 @@ const stopWorker=startWorker(db);
 const stopStudioWorker=startStudioWorker(db);
 const server=app.listen(Number(process.env.PORT)||3000,'0.0.0.0',()=>console.log(`Query Studio listening on port ${Number(process.env.PORT)||3000}`));
 let exiting=false;
-async function shutdown(){if(exiting)return;exiting=true;stopWorker();stopStudioWorker();server.close();setTimeout(()=>process.exit(0),25000).unref();await db.close();process.exit(0);}
+async function shutdown(){if(exiting)return;exiting=true;stopWorker();const draining=stopStudioWorker();server.close();setTimeout(()=>process.exit(0),25000).unref();await draining;await db.close();process.exit(0);}
 process.on('SIGTERM',shutdown);process.on('SIGINT',shutdown);
