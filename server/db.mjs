@@ -29,6 +29,7 @@ export async function openDatabase(url = process.env.DATABASE_URL) {
   if (url) {
     const { Pool } = await import('pg');
     const pool = new Pool({ connectionString: url, max: 8, connectionTimeoutMillis: 10000 });
+    pool.on('error',err=>console.error('Idle database connection error:',err.code||'unknown')); // pg removes failed idle clients; keep HTTP process alive for recovery.
     db = {query:(...a)=>pool.query(...a), close:()=>pool.end(), transaction:async fn=>{ const c=await pool.connect();try{await c.query('BEGIN');const result=await fn(c);await c.query('COMMIT');return result;}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}};
   } else {
     if (process.env.NODE_ENV === 'production') throw new Error('生产环境必须配置 DATABASE_URL，不能使用临时文件保存词库。');
