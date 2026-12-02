@@ -156,3 +156,12 @@ test('旧文件可补月份，归档可反复修改；无效月份或不存在�
   assert.equal((await agent.get(`/api/datasets/month:2026-08:${rule}/summary`)).body.totals.qv,7);
   const init=(await agent.get('/api/init')).body;assert.equal(init.datasets.find(d=>d.id===id).data_month,'2026-08');
 });
+test('文件移出月份后保留明细和标签，可重新归档，不重复计入月汇总',async()=>{
+  const out=await agent.post(`/api/datasets?rule=${rule}&name=archive-clear.csv&month=2026-07`).set('Content-Type','text/csv').send('query,qv\n月度苹果,9\n').expect(200);
+  const id=out.body.id;await agent.post('/api/datasets/month').send({ids:[id],month:null}).expect(200);
+  await agent.get(`/api/datasets/month:2026-07:${rule}/summary`).expect(404);
+  const file=(await agent.get(`/api/datasets/${id}/summary`).expect(200)).body;
+  assert.equal(file.dataset.data_month,null);assert.equal(file.totals.qv,9);assert.equal(file.groups[0].l1,'B');
+  await agent.post('/api/datasets/month').send({ids:[id],month:'2026-07'}).expect(200);
+  assert.equal((await agent.get(`/api/datasets/month:2026-07:${rule}/summary`)).body.totals.qv,9);
+});
