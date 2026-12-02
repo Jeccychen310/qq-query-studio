@@ -113,3 +113,46 @@ test('全量批处理提交、结果按ID回收、重启重入不重复覆盖',a
     await processJob(db,j);assert.equal((await db.query('SELECT l1 FROM labels WHERE rule_id=$1 AND query_key=$2',[rule,keyOf('批处理词甲')])).rows[0].l1,'B');
   }finally{globalThis.fetch=old;if(key)process.env.OPENAI_API_KEY=key;else delete process.env.OPENAI_API_KEY;}
 });
+
+test('按数据月份上传，月汇总跨文件去重累计QV，隔离月份和规则版本',async()=>{
+  const upload=async(name,month,text,version=rule)=>agent.post(`/api/datasets?rule=${version}&name=${name}&month=${month}&reference=1000`).set('Content-Type','text/csv').send(text).expect(200);
+  const a=(await upload('oct-a.csv','2026-10','query,qv,uv,clk\n月度苹果,10,1,0\n月度梨子,50,1,0\n')).body;
+  const b=(await upload('oct-b.csv','2026-10','query,qv,uv,clk\n月度苹果,30,2,3\n月度梨子,50,1,0\n')).body;
+  await upload('nov.csv','2026-11','query,qv\n月度苹果,90\n');
+  const version=(await agent.post('/api/rules').send({name:'month-v2',prompt:DEFAULT_PROMPT+'\n月度隔离规则测试。'})).body.id;
+  await upload('other-version.csv','2026-10','query,qv\n另版苹果,700\n',version);
+  const scope=`month:2026-10:${rule}`;
+  const summary=(await agent.get(`/api/datasets/${scope}/summary`).expect(200)).body;
+  assert.equal(summary.dataset.monthly,true);assert.equal(Number(summary.dataset.file_count),2);
+  assert.equal(Number(summary.dataset.input_rows),4);assert.equal(Number(summary.dataset.unique_rows),2);
+  assert.equal(Number(summary.dataset.reference_qv),1000);assert.equal(summary.totals.qv,140);assert.equal(summary.totals.count,2);
+  const demand=(await agent.get(`/api/datasets/${scope}/summary?scope=demand`).expect(200)).body;
+  assert.equal(demand.totals.qv,140); // Same word's two UV=1 rows sum to 2, so it is not anomalous.
+  const list=(await agent.get(`/api/datasets/${scope}/items?q=苹果`).expect(200)).body;
+  assert.equal(list.total,1);assert.equal(Number(list.rows[0].qv),40);
+  await agent.post('/api/library/label').send({rule,query:'月度苹果',l1:'B',l2:'食物饮品',reason:'月度共享标签'}).expect(200);
+  const labelled=(await agent.get(`/api/datasets/${scope}/summary`).expect(200)).body;
+  assert.equal(Number(labelled.groups.find(g=>g.l1==='B').qv),40);
+  assert.equal((await agent.get(`/api/datasets/${scope}/items?l1=B`)).body.total,1);
+  const exported=await agent.get('/api/export?dataset='+scope).expect(200);assert.match(exported.text,/data_month/);assert.match(exported.text,/2026-10/);assert.equal(exported.text.trim().split('\n').length,3);
+  await agent.post('/api/datasets/month').send({ids:[a.id,b.id],month:'2026-09'}).expect(200);
+  await agent.get(`/api/datasets/${scope}/summary`).expect(404);
+  assert.equal((await agent.get(`/api/datasets/month:2026-09:${rule}/summary`)).body.totals.qv,140);
+  assert.equal((await agent.get(`/api/datasets/${a.id}/summary`)).body.dataset.data_month,'2026-09');
+});
+test('旧文件可补月份，归档可反复修改；无效月份或不存在的文件原子拒绝',async()=>{
+  const id=(await agent.post(`/api/datasets?rule=${rule}&name=old.csv`).set('Content-Type','text/csv').send('query,qv\n旧文件词,7\n').expect(200)).body.id;
+  for(const invalid of ['2026-00','2026-13','26-11','2026-1','2026-11-01']){
+    await agent.post('/api/datasets/month').send({ids:[id],month:invalid}).expect(400);
+    await agent.post(`/api/datasets?rule=${rule}&month=${invalid}`).set('Content-Type','text/csv').send('query,qv\n错误,1\n').expect(400);
+  }
+  await agent.post('/api/datasets/month').send({ids:[id,'nonexistent'],month:'2026-08'}).expect(400);
+  assert.equal((await agent.get(`/api/datasets/${id}/summary`)).body.dataset.data_month,null);
+  await request(app).post('/api/datasets/month').send({ids:[id],month:'2026-08'}).expect(401);
+  await agent.post('/api/datasets/month').send({ids:[id,id],month:'2026-08'}).expect(200);
+  const first=(await agent.get(`/api/datasets/month:2026-08:${rule}/summary`)).body;
+  assert.equal(first.totals.count,1);assert.equal(first.totals.qv,7);
+  await agent.post('/api/datasets/month').send({ids:[id],month:'2026-08'}).expect(200);
+  assert.equal((await agent.get(`/api/datasets/month:2026-08:${rule}/summary`)).body.totals.qv,7);
+  const init=(await agent.get('/api/init')).body;assert.equal(init.datasets.find(d=>d.id===id).data_month,'2026-08');
+});
