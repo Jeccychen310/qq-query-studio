@@ -4,8 +4,8 @@ import request from 'supertest';
 import { openDatabase,ruleId,saveLabels } from '../server/db.mjs';
 import { DEFAULT_PROMPT } from '../server/prompt.mjs';
 import { createApp } from '../server/app.mjs';
-import { decodeResults } from '../server/model.mjs';
-import { processJob,pendingItems } from '../server/jobs.mjs';
+import { decodeResults,requestBody,modelConfig,apiFetch } from '../server/model.mjs';
+import { processJob,pendingItems,claimItems } from '../server/jobs.mjs';
 import { deterministic,norm,keyOf } from '../server/taxonomy.mjs';
 import {mergeFiles} from '../src/upload-utils.mjs';
 
@@ -64,7 +64,9 @@ test('缺少query、负数、错误基数明确失败；无密钥不创建计费
   await agent.post(`/api/datasets?rule=${rule}`).set('Content-Type','text/csv').send('word,qv\na,2\n').expect(400);
   await agent.post(`/api/datasets?rule=${rule}`).set('Content-Type','text/csv').send('query,qv\n苹果,-1\n').expect(400);
   await agent.post(`/api/datasets?rule=${rule}&reference=1`).set('Content-Type','text/csv').send('query,qv\n苹果,2\n').expect(400);
-  await agent.post('/api/jobs').send({dataset,mode:'batch'}).expect(503);
+  const reused=await agent.post('/api/jobs').send({dataset,mode:'batch'}).expect(200);assert.equal(reused.body.reused,true);
+  const fresh=await agent.post(`/api/datasets?rule=${rule}&name=no-key-fresh.csv`).set('Content-Type','text/csv').send('query,qv\n未标注的新词样本,1\n').expect(200);
+  await agent.post('/api/jobs').send({dataset:fresh.body.id,mode:'batch'}).expect(503);
 });
 test('缺失UV和点击数不会误判异常或导致入库失败',async()=>{
   const r=await agent.post(`/api/datasets?rule=${rule}&name=missing.csv`).set('Content-Type','text/csv').send('query,qv,clk\n缺失用户,100,20\n缺失点击,100,\n').expect(200);
@@ -156,6 +158,7 @@ test('旧文件可补月份，归档可反复修改；无效月份或不存在�
   assert.equal((await agent.get(`/api/datasets/month:2026-08:${rule}/summary`)).body.totals.qv,7);
   const init=(await agent.get('/api/init')).body;assert.equal(init.datasets.find(d=>d.id===id).data_month,'2026-08');
 });
+
 test('文件移出月份后保留明细和标签，可重新归档，不重复计入月汇总',async()=>{
   const out=await agent.post(`/api/datasets?rule=${rule}&name=archive-clear.csv&month=2026-07`).set('Content-Type','text/csv').send('query,qv\n月度苹果,9\n').expect(200);
   const id=out.body.id;await agent.post('/api/datasets/month').send({ids:[id],month:null}).expect(200);
@@ -164,4 +167,82 @@ test('文件移出月份后保留明细和标签，可重新归档，不重复�
   assert.equal(file.dataset.data_month,null);assert.equal(file.totals.qv,9);assert.equal(file.groups[0].l1,'B');
   await agent.post('/api/datasets/month').send({ids:[id],month:'2026-07'}).expect(200);
   assert.equal((await agent.get(`/api/datasets/month:2026-07:${rule}/summary`)).body.totals.qv,9);
+});
+
+function withEnv(values,fn){const before=Object.fromEntries(Object.keys(values).map(k=>[k,process.env[k]]));for(const [k,v]of Object.entries(values)){if(v===undefined)delete process.env[k];else process.env[k]=v;}return Promise.resolve().then(fn).finally(()=>{for(const [k,v]of Object.entries(before)){if(v===undefined)delete process.env[k];else process.env[k]=v;}});}
+const chatResult=items=>({model:'deepseek-flash',usage:{prompt_tokens:17,completion_tokens:23},choices:[{finish_reason:'stop',message:{content:JSON.stringify({results:items.map(i=>({id:i.id,l1:'C',l2:'未识别名称',risk_label:'',needs_review:true,reason:'测试名称'}))})}}]});
+test('DeepSeek/Qwen请求关闭思考、仅发query，严格校验Chat JSON完整性和类型',async()=>{
+  const items=[{row_no:1,query:'测试词',query_key:keyOf('测试词'),qv:100}];
+  await withEnv({MODEL_PROVIDER:'deepseek',DEEPSEEK_API_KEY:'test-deepseek-only'},async()=>{
+    const c=modelConfig(),body=requestBody(DEFAULT_PROMPT,items,c);assert.equal(c.model,'deepseek-flash');assert.equal(body.thinking.type,'disabled');assert.equal(body.response_format.type,'json_object');
+    assert.deepEqual(JSON.parse(body.messages[1].content),[{id:1,query:'测试词'}]);assert.match(body.messages[0].content,/JSON/);
+    assert.equal(decodeResults(chatResult([{id:1}]),items,c)[0].model,'deepseek-flash');
+    const compact={choices:[{finish_reason:'stop',message:{content:JSON.stringify({results:[[1,'B','食物饮品','',false,'常见词']]})}}]};assert.equal(decodeResults(compact,items,c)[0].l1,'B');
+    assert.throws(()=>decodeResults({choices:[{finish_reason:'length',message:{content:'{}'}}]},items,c),/未完成/);
+    assert.throws(()=>decodeResults({choices:[{finish_reason:'stop',message:{content:' '}}]},items,c),/JSON/);
+    const bad=chatResult([{id:1}]);bad.choices[0].message.content=JSON.stringify({results:[{id:1,l1:'C',l2:'未识别名称',risk_label:'',needs_review:'false',reason:'错误类型'}]});assert.throws(()=>decodeResults(bad,items,c),/字段类型/);
+  });
+  await withEnv({MODEL_PROVIDER:'qwen',DASHSCOPE_API_KEY:'test-qwen-only'},async()=>{const c=modelConfig(),body=requestBody(DEFAULT_PROMPT,items,c);assert.equal(c.model,'qwen4-max');assert.equal(body.enable_thinking,false);assert.equal(body.response_format.json_schema.strict,true);assert.equal(c.batch,true);});
+  await withEnv({MODEL_PROVIDER:'qwen',QWEN_BASE_URL:'https://dashscope-intl.aliyuncs.com/compatible-mode/v1'},async()=>assert.equal(modelConfig().batch,false));
+});
+test('跨月份、文件和模型共用同规则词库，只向DeepSeek发送新词并保存用量',async()=>{
+  await withEnv({MODEL_PROVIDER:'deepseek',DEEPSEEK_API_KEY:'test-deepseek-only',OPENAI_API_KEY:'test-must-not-use-gpt'},async()=>{
+    const upload=async(name,month,text)=>(await agent.post(`/api/datasets?rule=${rule}&name=${name}&month=${month}`).set('Content-Type','text/csv').send(text).expect(200)).body.id;
+    await agent.post('/api/library/label').send({rule,query:'CacheExisting',l1:'B',l2:'其他通用名词',reason:'旧词库保留'}).expect(200);
+    const a=await upload('increment-oct.csv','2026-10','query,qv\nＣａｃｈｅＥｘｉｓｔｉｎｇ,9\n增量甲词,3\n增量乙词,4\n');
+    const b=await upload('increment-nov.csv','2026-11','query,qv\ncacheexisting,1\n增量甲词,2\n增量丙词,5\n');
+    const ja=(await agent.post('/api/jobs').send({dataset:a,mode:'batch'}).expect(200)).body;
+    const jb=(await agent.post('/api/jobs').send({dataset:b,mode:'all'}).expect(200)).body;
+    assert.equal(ja.mode,'realtime');assert.equal(ja.model,'deepseek-flash');
+    let jobA=(await db.query('SELECT * FROM jobs WHERE id=$1',[ja.id])).rows[0],jobB=(await db.query('SELECT * FROM jobs WHERE id=$1',[jb.id])).rows[0];
+    assert.equal(jobA.max_queries,null);assert.equal(jobA.provider,'deepseek');
+    const old=globalThis.fetch,calls=[];globalThis.fetch=async(url,options)=>{assert.equal(url,'https://api.deepseek.com/chat/completions');assert.equal(options.headers.Authorization,'Bearer test-deepseek-only');const body=JSON.parse(options.body);assert.equal(body.thinking.type,'disabled');const list=JSON.parse(body.messages[1].content);calls.push(list.map(r=>r.query));return Response.json(chatResult(list));};
+    try{
+      await processJob(db,jobA);jobA=(await db.query('SELECT * FROM jobs WHERE id=$1',[ja.id])).rows[0];assert.equal(jobA.processed,2);assert.equal(Number(jobA.input_tokens),17);assert.equal(Number(jobA.output_tokens),23);
+      // A running job retains the provider/model snapshot even when defaults change.
+      process.env.MODEL_PROVIDER='qwen';await processJob(db,jobB);await processJob(db,jobA);
+      assert.deepEqual(calls,[['增量甲词','增量乙词'],['增量丙词']]);
+      const before=(await db.query('SELECT count(*) n FROM jobs')).rows[0].n;
+      const reused=(await agent.post('/api/jobs').send({dataset:b,mode:'all'}).expect(200)).body;
+      assert.equal(reused.reused,true);assert.equal((await db.query('SELECT count(*) n FROM jobs')).rows[0].n,before);
+      const items=(await agent.get(`/api/datasets/${b}/items`).expect(200)).body.rows;assert.ok(items.every(r=>r.l1));assert.equal(items.find(r=>r.query==='cacheexisting').source,'manual');
+      const init=(await agent.get('/api/init')).body;assert.equal(init.modelConfig.provider,'qwen');assert.ok(!JSON.stringify(init).includes('test-deepseek-only'));
+    }finally{globalThis.fetch=old;}
+  });
+});
+test('同规则并行文件抢占同一个新词，后续任务等待词库；失败后可重新领取',async()=>{
+  const upload=async name=>(await agent.post(`/api/datasets?rule=${rule}&name=${name}`).set('Content-Type','text/csv').send('query,qv\n并发唯一新词,3\n').expect(200)).body.id;
+  const a=await upload('claim-a.csv'),b=await upload('claim-b.csv');
+  await db.query("INSERT INTO jobs(id,dataset_id,rule_id,mode) VALUES('claim-job-a',$1,$3,'realtime'),('claim-job-b',$2,$3,'realtime')",[a,b,rule]);
+  const ja=(await db.query("SELECT * FROM jobs WHERE id='claim-job-a'")).rows[0],jb=(await db.query("SELECT * FROM jobs WHERE id='claim-job-b'")).rows[0];
+  assert.equal((await claimItems(db,ja)).length,1);assert.equal((await claimItems(db,jb)).length,0);
+  await processJob(db,jb);const waiting=(await db.query("SELECT * FROM jobs WHERE id='claim-job-b'")).rows[0];assert.notEqual(waiting.status,'completed');assert.match(waiting.error,/等待/);
+  await db.query("UPDATE jobs SET status='error' WHERE id='claim-job-a'");assert.equal((await claimItems(db,jb)).length,1);
+  await agent.post('/api/library/label').send({rule,query:'并发唯一新词',l1:'B',l2:'其他通用名词',reason:'已人工入库'}).expect(200);
+  await processJob(db,jb);assert.equal((await db.query("SELECT status FROM jobs WHERE id='claim-job-b'")).rows[0].status,'completed');
+});
+test('新平台缺少Key时不回退GPT、不创建任务，平台错误不输出密钥',async()=>{
+  await withEnv({MODEL_PROVIDER:'deepseek',DEEPSEEK_API_KEY:undefined,OPENAI_API_KEY:'test-old-gpt-key'},async()=>{
+    const d=(await agent.post(`/api/datasets?rule=${rule}&name=no-new-key.csv`).set('Content-Type','text/csv').send('query,qv\n新平台未配置词,3\n').expect(200)).body.id;
+    const r=await agent.post('/api/jobs').send({dataset:d,mode:'all'}).expect(503);assert.match(r.body.error,/DEEPSEEK_API_KEY/);
+    await assert.rejects(apiFetch('/chat/completions'),/DEEPSEEK_API_KEY/);
+  });
+  await withEnv({MODEL_PROVIDER:'deepseek',DEEPSEEK_API_KEY:'test-secret-redact'},async()=>{const old=globalThis.fetch;globalThis.fetch=async()=>Response.json({error:{message:'wrong test-secret-redact'}},{status:401});try{await assert.rejects(apiFetch('/chat/completions'),e=>!e.message.includes('test-secret-redact')&&e.httpStatus===401);}finally{globalThis.fetch=old;}});
+});
+test('Qwen折扣Batch使用chat端点与非思考JSON Schema，结果回收到共用词库',async()=>{
+  await withEnv({MODEL_PROVIDER:'qwen',DASHSCOPE_API_KEY:'test-qwen-only'},async()=>{
+    const d=(await agent.post(`/api/datasets?rule=${rule}&name=qwen-batch.csv`).set('Content-Type','text/csv').send('query,qv\n千问批处理新词,8\n').expect(200)).body.id;
+    const id=(await agent.post('/api/jobs').send({dataset:d,mode:'batch'}).expect(200)).body.id;
+    let job=(await db.query('SELECT * FROM jobs WHERE id=$1',[id])).rows[0];assert.equal(job.mode,'batch');
+    const old=globalThis.fetch;globalThis.fetch=async(url,options)=>{
+      assert.ok(url.startsWith('https://dashscope.aliyuncs.com/compatible-mode/v1/'));
+      if(url.endsWith('/files')){const lines=(await options.body.get('file').text()).trim().split('\n').map(JSON.parse);assert.equal(lines[0].url,'/v1/chat/completions');assert.equal(lines[0].body.enable_thinking,false);assert.equal(lines[0].body.response_format.type,'json_schema');return Response.json({id:'qwen-input'});}
+      if(url.includes('/batches?'))return Response.json({data:[]});
+      if(url.endsWith('/batches')){assert.equal(JSON.parse(options.body).endpoint,'/v1/chat/completions');return Response.json({id:'qwen-remote',status:'validating'});}
+      if(url.endsWith('/batches/qwen-remote'))return Response.json({status:'completed',output_file_id:'qwen-output'});
+      if(url.endsWith('/files/qwen-output/content')){const chunk=(await db.query('SELECT * FROM batch_chunks WHERE job_id=$1',[id])).rows[0];return new Response(JSON.stringify({custom_id:chunk.custom_id,response:{status_code:200,body:{...chatResult(chunk.item_ids.map(id=>({id}))),model:'qwen4-max'}}})+'\n');}
+      throw new Error('Unexpected '+url);
+    };
+    try{await processJob(db,job);job=(await db.query('SELECT * FROM jobs WHERE id=$1',[id])).rows[0];await processJob(db,job);const done=(await db.query('SELECT * FROM jobs WHERE id=$1',[id])).rows[0];assert.equal(done.status,'completed');assert.equal(done.processed,1);assert.equal(Number(done.input_tokens),17);assert.equal((await pendingItems(db,job)).length,0);}finally{globalThis.fetch=old;}
+  });
 });
