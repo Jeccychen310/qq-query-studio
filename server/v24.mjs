@@ -39,9 +39,10 @@ CREATE INDEX IF NOT EXISTS studio_items_coverage ON studio_items(file_id,query_k
 export async function ensureV24(db){for(const sql of v24Schema.split(';').map(s=>s.trim()).filter(Boolean))await db.query(sql);await ensureBReview(db);}
 function riskToken(code,token,reason){
  if(token==='none')return null;
- const [status,subtype,level,confidence,priority,...rest]=String(token||'').split('|');
+ const [status,rawSubtype,level,confidence,priority,...rest]=String(token||'').split('|');
+ const subtype=code==='R1'&&rawSubtype==='性交易线索'?'性邀约/性交易线索':rawSubtype;
  if(rest.length||!['suspected','confirmed'].includes(status)||!RISK_SUBTYPES[code].includes(subtype)||!['unknown','low','medium','high'].includes(level)||!confidences.includes(confidence)||!['normal','urgent'].includes(priority)||!reason?.trim())throw Error(code+'风险字段或子类不在允许范围');
- return {risk_code:code,risk_subtype:subtype,risk_status:status,risk_level:level,risk_confidence:confidence,review_priority:/未成年人|性剥削/.test(subtype)?'urgent':priority,risk_reason:reason.slice(0,300),matched_text:'',evidence_source:'model',review_status:'待复核'};
+ return {risk_code:code,risk_subtype:subtype,...(subtype!==rawSubtype?{raw_subtype:rawSubtype}:{}),risk_status:status,risk_level:level,risk_confidence:confidence,review_priority:/未成年人|性剥削/.test(subtype)?'urgent':priority,risk_reason:reason.slice(0,300),matched_text:'',evidence_source:'model',review_status:'待复核'};
 }
 export function validateRisks(risks){if(!Array.isArray(risks)||risks.length>2)throw Error('风险标签最多R1和R2各一条');const seen=new Set();return risks.map(r=>{if(!r||seen.has(r.risk_code)||!RISK_NAMES[r.risk_code])throw Error('风险标签类型不正确或重复');seen.add(r.risk_code);const checked=riskToken(r.risk_code,[r.risk_status,r.risk_subtype,r.risk_level,r.risk_confidence,r.review_priority||'normal'].join('|'),String(r.risk_reason||''));return {...checked,matched_text:String(r.matched_text||'').slice(0,200),evidence_source:'manual',review_status:r.review_status==='人工排除'?'人工排除':r.risk_status==='suspected'?'待复核':'人工确认'};});}
 export function decodeV24(text,inputs){
@@ -51,7 +52,7 @@ export function decodeV24(text,inputs){
  for(const cells of lines){if(cells[0]==='query'&&cells[1]==='is_slang')continue;const input=byKey.get(norm(cells[0]));if(!input){extra++;continue;}const k=norm(input.query);if(!matches.has(k))matches.set(k,[]);matches.get(k).push(cells);}
  if(!matches.size)throw Error('整批新版输出无法对应输入词；响应已保存，请检查13列协议后恢复');
  const labels=inputs.map(input=>{const rows=matches.get(norm(input.query))||[],issues=[],riskIssues=[];let raw=null,label;
-  try{if(rows.length!==1)throw Error(rows.length?'模型重复返回该词':'模型漏返回该词');const cells=rows[0];if(cells.length===12&&cells[11]==='none')cells.push('');raw=Object.fromEntries(V24_FIELDS.map((k,i)=>[k,cells[i]??'']));if(cells.length<9)throw Error('新版模型字段数应为13列，实际'+cells.length+'列');
+  try{if(rows.length!==1)throw Error(rows.length?'模型重复返回该词':'模型漏返回该词');const cells=rows[0];if(cells.length>13&&cells.slice(13).every(v=>v===''))cells.length=13;if(cells.length===12&&cells[11]==='none')cells.push('');raw=Object.fromEntries(V24_FIELDS.map((k,i)=>[k,cells[i]??'']));if(cells.length<9)throw Error('新版模型字段数应为13列，实际'+cells.length+'列');
    if(!categories.includes(raw.category)||!['Y','N','?'].includes(raw.is_slang)||!['Y','N'].includes(raw.is_variant)||!confidences.includes(raw.confidence)||!SPECIFICITIES.includes(raw.specificity))throw Error('新版主分类或字段不在允许范围（A8已停用）');
    if(raw.category==='A4'&&!INTERESTS.includes(raw.category_l2))throw Error('A4兴趣子方向不在允许范围');if(raw.category!=='A4'&&raw.category_l2){raw.category_l2='';issues.push('非兴趣类的二级类别已留空');}
    label=Object.fromEntries(V24_FIELDS.slice(0,9).map(k=>[k,raw[k]]));label.query=input.query;if(raw.query!==input.query)issues.push('模型改写了query，已按规范化匹配原词');
@@ -117,7 +118,7 @@ export function riskSummary(rows,total,totalQv){const assessed=rows.filter(r=>r.
 const safeTsv=v=>{const s=String(typeof v==='object'?JSON.stringify(v):v??'').replace(/[\t\r\n]/g,' ');return /^[=+\-@]/.test(s)?"'"+s:s;};
 const jobProgressSql='SELECT id,file_id,status,limit_words,processed,total_words,rule_version,run_id,review_id,review_category,input_tokens,output_tokens,model,error,last_error,last_warning,review_count,resume_count,created_at,updated_at FROM studio_jobs ORDER BY created_at DESC LIMIT 20';
 export function registerV24Routes(app,db,{reviewRows}={}){
- registerBReviewRoutes(app,db);
+ registerBReviewRoutes(app,db,{decode:decodeV24,save:saveV24Labels});
  const activeLabel="(l.rule_version='2.4' AND l.run_id=(SELECT active_run_id FROM studio_state WHERE id=1))";
  const enabled=async()=>((await db.query('SELECT rule_version FROM studio_state WHERE id=1')).rows[0]?.rule_version===VERSION);
  app.get('/api/v2/jobs/progress',async(req,res)=>res.json({jobs:(await db.query(jobProgressSql)).rows}));
