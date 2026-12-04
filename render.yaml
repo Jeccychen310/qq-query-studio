@@ -31,7 +31,7 @@ services:
 databases:
   - name: qq-query-studio-db
     plan: 0.1c-256mb
-    diskSizeGB: 1
+    diskSizeGB: 5
     region: oregon
     databaseName: query_studio
     user: query_studio
