@@ -22,13 +22,14 @@ ALTER TABLE studio_jobs ADD COLUMN IF NOT EXISTS review_category TEXT NOT NULL D
 ALTER TABLE studio_v24_queue ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS studio_v24_queue_priority ON studio_v24_queue(job_id,state,priority DESC,qv DESC,query_key);
 CREATE TABLE IF NOT EXISTS studio_b_review_runs(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,revision TEXT NOT NULL,before_prompt TEXT NOT NULL,prompt TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),UNIQUE(run_id,revision));
+ALTER TABLE studio_b_review_runs ADD COLUMN IF NOT EXISTS replay_revision TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS studio_b_review_words(review_id TEXT NOT NULL REFERENCES studio_b_review_runs(id),query_key TEXT NOT NULL,input JSONB NOT NULL,before_label JSONB NOT NULL,qv BIGINT NOT NULL,stratum INTEGER NOT NULL,after_label JSONB,applied_at TIMESTAMPTZ,last_job_id TEXT,PRIMARY KEY(review_id,query_key));
 CREATE INDEX IF NOT EXISTS studio_b_review_remaining ON studio_b_review_words(review_id,applied_at,stratum,qv DESC);
 `;
 export async function ensureBReview(db){for(const sql of schema.split(';').map(s=>s.trim()).filter(Boolean))await db.query(sql);}
 
 export function checkBReviewLabels(labels,job){
- if(!job.review_id)return labels;
+ if(!job.review_id&&!job.prompt?.includes(B_REVIEW_REVISION))return labels;
  for(const r of labels){
   r.b_review_technical_error=(r.validation_issues||[]).some(s=>/字段数|主分类或字段不在|兴趣子方向不在|模型漏返回|模型重复返回/.test(s));
   if(r.category==='B'&&(r.confidence==='low'||r.specificity==='含义待确认'||/待确认|含义不明|未知缩写|普通缩写|单字母.*表达|^(普通(概念|词|表达)|日常(概念|词|表达))$/.test(r.meaning))){
@@ -36,6 +37,8 @@ export function checkBReviewLabels(labels,job){
    r.class_review_reason=[r.class_review_reason,'B复审：主要含义不可靠，转E待确认'].filter(Boolean).join('；');
   }
   if(r.is_slang==='N'&&/暗语|黑话|圈层代称/.test(r.meaning)){r.is_slang='?';r.classification_review=true;r.class_review_reason=[r.class_review_reason,'表达属性与含义不一致，黑话属性待确认'].filter(Boolean).join('；');}
+  if(r.category==='A7'&&r.specificity==='主题明确意图不明'&&/亦涉|或指|可能|含义待确认/.test(r.meaning)){r.category='E';r.category_l2='';r.confidence='low';r.specificity='含义待确认';r.classification_review=true;r.class_review_reason=[r.class_review_reason,'业务指向只有候选解释，需人工确认'].filter(Boolean).join('；');}
+  for(const risk of r.risks||[]){if(risk.evidence_source!=='manual_anchor'&&risk.risk_status==='confirmed'&&/可能|疑似|常指|常涉|或指|或为|亦涉|可能性/.test(risk.risk_reason)){risk.risk_status='suspected';risk.risk_confidence='low';r.risk_review=true;r.risk_review_reason=[r.risk_review_reason,'风险依据为候选解释，调整为疑似待复核'].filter(Boolean).join('；');}}
   r.needs_review=r.classification_review||r.risk_review;r.review_reason=[r.class_review_reason,r.risk_review_reason].filter(Boolean).join('；');
  }
  return labels;
@@ -60,7 +63,7 @@ export function protectBReviewResult(value,old,job){
 const current="l.rule_version='2.4' AND l.run_id=(SELECT active_run_id FROM studio_state WHERE id=1)";
 export async function bReviewSummary(db){
  const currentB=(await db.query(`SELECT count(*)::integer total,count(*) FILTER(WHERE NOT risk_assessed)::integer unassessed,count(*) FILTER(WHERE needs_review)::integer review,count(*) FILTER(WHERE source='manual')::integer manual FROM studio_labels l WHERE ${current} AND category='B'`)).rows[0];
- const run=(await db.query('SELECT id,revision,created_at FROM studio_b_review_runs WHERE run_id=(SELECT active_run_id FROM studio_state WHERE id=1) ORDER BY created_at DESC LIMIT 1')).rows[0];
+ const run=(await db.query('SELECT id,revision,replay_revision,created_at FROM studio_b_review_runs WHERE run_id=(SELECT active_run_id FROM studio_state WHERE id=1) ORDER BY created_at DESC LIMIT 1')).rows[0];
  if(!run)return {current:currentB,review:null};
  const counts=(await db.query(`SELECT count(*)::integer total,count(*) FILTER(WHERE applied_at IS NOT NULL)::integer reviewed,count(*) FILTER(WHERE applied_at IS NULL)::integer remaining,count(*) FILTER(WHERE after_label->>'needs_review'='true')::integer needs_review,count(*) FILTER(WHERE after_label->>'risk_assessed'='false')::integer risk_unassessed FROM studio_b_review_words WHERE review_id=$1`,[run.id])).rows[0];
  const groups=(await db.query(`SELECT after_label->>'category' category,count(*)::integer count,COALESCE(sum(qv),0) qv FROM studio_b_review_words WHERE review_id=$1 AND applied_at IS NOT NULL GROUP BY after_label->>'category' ORDER BY count(*) DESC`,[run.id])).rows;
@@ -98,8 +101,24 @@ export async function createBReviewJob(db,body={}){
  });
 }
 
-export function registerBReviewRoutes(app,db){
+export function registerBReviewRoutes(app,db,{decode,save}={}){
  app.get('/api/v2/v24/b-review',async(req,res)=>res.json(await bReviewSummary(db)));
+ app.post('/api/v2/v24/b-review/replay',async(req,res)=>{
+  const run=(await db.query('SELECT * FROM studio_b_review_runs WHERE run_id=(SELECT active_run_id FROM studio_state WHERE id=1) ORDER BY created_at DESC LIMIT 1')).rows[0];if(!run)throw Error('尚未开始B类复审');
+  const revision='b-response-repair-2026-12-04-v1';let repaired=0;
+  await db.transaction(async tx=>{
+   const locked=(await tx.query('SELECT replay_revision FROM studio_b_review_runs WHERE id=$1 FOR UPDATE',[run.id])).rows[0];if(locked.replay_revision===revision)return;
+   if((await tx.query("SELECT id FROM studio_jobs WHERE status IN ('queued','running','paused') LIMIT 1")).rows.length)throw Error('请等待当前任务结束，再本地回放保存响应');
+   const batches=(await tx.query("SELECT b.*,to_jsonb(j) job FROM studio_batches b JOIN studio_jobs j ON j.id=b.job_id WHERE j.review_id=$1 AND b.state='applied' AND b.response IS NOT NULL ORDER BY b.batch_no",[run.id])).rows;
+   for(const batch of batches){const labels=checkBReviewLabels(decode(batch.response.choices?.[0]?.message?.content,batch.input_rows).labels,batch.job);const saved=(await tx.query('SELECT query_key,after_label FROM studio_b_review_words WHERE review_id=$1 AND last_job_id=$2',[run.id,batch.job_id])).rows,map=new Map(saved.map(w=>[w.query_key,w.after_label]));
+    const chosen=labels.filter(r=>map.has(batch.input_rows.find(i=>i.query===r.query)?.query_key));
+    for(const r of chosen){const input=batch.input_rows.find(i=>i.query===r.query);r.evidence={...map.get(input.query_key).evidence,validation_issues:r.validation_issues,local_replay:revision};}
+    if(chosen.length){await save(tx,chosen,batch.job,{model:batch.response.model||batch.job.model,batch_id:'b-local-replay:'+randomUUID()});await tx.query('UPDATE studio_b_review_words w SET after_label=to_jsonb(l) FROM studio_labels l WHERE w.review_id=$1 AND w.query_key=l.query_key AND w.query_key=ANY($2::text[])',[run.id,batch.input_rows.map(r=>r.query_key)]);repaired+=chosen.length;}
+   }
+   await tx.query("UPDATE studio_jobs j SET review_count=(SELECT count(*) FROM studio_b_review_words w WHERE w.last_job_id=j.id AND w.after_label->>'needs_review'='true'),last_warning='已本地回放保存响应，未额外调用模型' WHERE j.review_id=$1",[run.id]);
+   await tx.query('UPDATE studio_b_review_runs SET replay_revision=$2 WHERE id=$1',[run.id,revision]);
+  });res.json({replayed:repaired,model_calls:0});
+ });
  app.get('/api/v2/v24/b-review/report',async(req,res)=>{res.set({'Content-Type':'application/json; charset=utf-8','Content-Disposition':'attachment; filename="b-review-summary.json"'});res.json(await bReviewSummary(db));});
  app.post('/api/v2/v24/b-review',async(req,res)=>res.json(await createBReviewJob(db,req.body)));
  app.get('/api/v2/v24/b-review/words',async(req,res)=>{
