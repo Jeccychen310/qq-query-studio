@@ -10,7 +10,7 @@ export function createBReviewUI({$,el,api,action,toast,table,stat,refresh,riskTe
   root.append(el('h2','B 类专项复审'),el('p','B 收紧为“日常概念 / 表达（需求未明）”。主要含义不可靠归 E，明确需求归对应业务类，风险独立判断。'));
   const metrics=el('div',undefined,'stats');metrics.id='b-review-metrics';root.append(metrics);
   const controls=el('div',undefined,'filters');
-  controls.append(makeButton('预览 B 类范围','b-review-refresh',load),makeButton('分层试审 100 词','b-review-trial',()=>start('trial')),makeButton('完成剩余 B 类复审','b-review-all',()=>start('all')));
+  controls.append(makeButton('修复已保存的试审结果','b-review-replay',async()=>{const d=await api('/v24/b-review/replay',{});toast('已本地回放 '+n(d.replayed)+' 词，0 次模型调用');await load();await refresh();}),makeButton('预览 B 类范围','b-review-refresh',load),makeButton('分层试审 100 词','b-review-trial',()=>start('trial')),makeButton('完成剩余 B 类复审','b-review-all',()=>start('all')));
   const report=el('a','下载复审统计','button');report.id='b-review-report';report.href='/api/v2/v24/b-review/report';controls.append(report);root.append(controls);
   root.append(el('p','预览不调用模型；开始复审才计费。原标签留快照，人工确认优先，试审过的词在剩余复审中自动跳过。','muted'));
   const note=el('p',undefined,'notice');note.id='b-review-note';root.append(note);
@@ -24,13 +24,13 @@ export function createBReviewUI({$,el,api,action,toast,table,stat,refresh,riskTe
  }
  async function start(mode){
   $('b-review-trial').disabled=true;$('b-review-all').disabled=true;
-  try{const d=await api('/v24/b-review',{mode});toast(d.reused?'已找到原复审任务，沿用保存进度':'已启动 B 类复审 '+n(d.total)+' 词');await refresh();}finally{await load();}
+  try{const d=await api('/v24/b-review',{mode});toast(d.reused?'已找到原复审任务，沿用保存进度':'已启动 B 类复审 '+n(d.total)+' 词');await load();await refresh();}finally{await load();}
  }
  async function load(){
   if(loading||!root)return;loading=true;
   try{data=await api('/v24/b-review');const r=data.review,busy=r?.jobs.some(j=>['queued','running','paused'].includes(j.status));
    stat($('b-review-metrics'),r?[['复审前 B 类',n(r.total),'本次固定范围'],['已完成复审',n(r.reviewed),'试审与后续任务去重'],['尚待复审',n(r.remaining),'从当前进度继续'],['仍需人工确认',n(r.needs_review),'业务、黑话或风险']]:[['当前 B 类',n(data.current.total),'跨月去重'],['风险评估异常',n(data.current.unassessed),'优先纳入复审'],['待人工确认',n(data.current.review),'包含含义与风险'],['人工业务标签',n(data.current.manual),'原判断优先保留']]);
-   $('b-review-trial').disabled=!!r||!data.current.total;$('b-review-all').disabled=!r||busy||!r.remaining;
+   $('b-review-replay').disabled=!r||busy||!r.reviewed||!!r.replay_revision;$('b-review-trial').disabled=!!r||!data.current.total;$('b-review-all').disabled=!r||busy||!r.remaining;
    $('b-review-note').textContent=r?`分层范围：${r.strata.map(s=>strata[s.stratum]+' '+n(s.count)+' 词').join('；')}。${r.jobs[0]?.status==='error'?'任务已中断，请在处理记录中从当前进度继续。':''}`:'先分层试审 100 词，核对后继续剩余范围。';
    $('b-review-groups').replaceChildren();for(const g of r?.groups||[]){const box=el('div',undefined,'insight-card');box.append(el('strong','B → '+g.category+' '+CATEGORY_NAMES[g.category]),el('p',n(g.count)+' 词 · '+n(g.qv)+' QV'));$('b-review-groups').append(box);}
    if(r)$('b-review-note').textContent+=` 复审前风险评估异常 ${n(r.risks.before_unassessed)} 词；已复审结果中风险评估异常 ${n(r.risk_unassessed)} 词。`;
