@@ -32,12 +32,12 @@ function renderJobs(){
   $('jobs').replaceChildren();if(!overview.jobs.length){$('jobs').append(el('p','尚未创建模型任务。导入文件不会自动产生调用费用。'));return;}
   for(const j of overview.jobs){
     const row=el('div',undefined,'job'),info=el('div'),buttons=el('div');
-    info.append(el('strong',`${statuses[j.status]} · ${j.rule_version==='2.4'?'v2.4 分类＋风险 · ':''}${j.limit_words?'100词试跑':j.rule_version==='2.4'?'本轮全量打标':'旧版增量打标'}`),el('small',`${j.model} · 已入库进度 ${num(j.processed)}${j.total_words?'/'+num(j.total_words):''} 词 · 输入/输出 ${num(j.input_tokens)} / ${num(j.output_tokens)} tokens`));
+    info.append(el('strong',`${statuses[j.status]} · ${j.rule_version==='2.4'?'v2.4 分类＋风险 · ':''}${j.review_category==='B'?(j.limit_words?'B类分层试审100词':'B类专项复审'):j.limit_words?'100词试跑':j.rule_version==='2.4'?'本轮全量打标':'旧版增量打标'}`),el('small',`${j.model} · 已入库进度 ${num(j.processed)}${j.total_words?'/'+num(j.total_words):''} 词 · 输入/输出 ${num(j.input_tokens)} / ${num(j.output_tokens)} tokens`));
     if(j.error)info.append(el('small','停止原因：'+j.error,'error'));
     else if(j.last_error)info.append(el('small','上次停止原因：'+j.last_error));
-    if(['error','cancelled','paused'].includes(j.status))info.append(el('small','进度已保存；从当前进度继续只处理未入库词，已有标签及待人工处理词均跳过。'));
+    if(['error','cancelled','paused'].includes(j.status))info.append(el('small',`${j.review_id?'复审进度已保存；继续仅处理本批尚未完成的词。':'进度已保存；从当前进度继续只处理未入库词，已有标签及待人工处理词均跳过。'}`));
     if(j.updated_at)info.append(el('small','最近更新：'+new Date(j.updated_at).toLocaleString('zh-CN')));
-    if(Number(j.review_count))info.append(el('small',`本任务已转人工处理 ${num(j.review_count)} 词，其他词继续打标。`));
+    if(Number(j.review_count))info.append(el('small',`本任务保留 ${num(j.review_count)} 词待人工处理，可在词库筛选复核。`));
     if(j.last_warning)info.append(el('small',j.last_warning));
     const actions=j.status==='paused'?[['resume','从当前进度继续'],['cancel','取消']]:['error','cancelled'].includes(j.status)?[['resume','从当前进度继续']]:['queued','running'].includes(j.status)?[['pause','暂停']]:[];
     for(const [act,label] of actions){const b=el('button',label);b.setAttribute('aria-label',label+'：'+j.id);b.onclick=()=>action(async()=>{b.disabled=true;try{await api('/jobs/'+j.id+'/action',{action:act});toast(act==='resume'?'已恢复当前任务，保留进度，仅处理未入库词':'任务状态已更新');await refresh();}finally{b.disabled=false;}});buttons.append(b);}
