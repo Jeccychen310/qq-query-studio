@@ -20,7 +20,7 @@ $('logout').onclick=()=>action(async()=>{await fetch('/api/logout',{method:'POST
 $('activate-button').onclick=()=>action(async()=>{$('activate-button').disabled=true;try{await api('/activate',{});await boot();toast('旧工作区已归档，新工作区已清空并启用');}finally{$('activate-button').disabled=false;}});
 async function refresh(cached=null){if(refreshing)return;refreshing=true;try{overview=cached||await api('/overview');if(!cached)try{localStorage.setItem('studio-overview-v24',JSON.stringify(overview));}catch{}const o=overview,ready=o.files.filter(f=>f.state==='ready');$('model-status').textContent=`${o.model.label} · ${cached?'缓存快照，正在同步':o.model.configured?'接口已配置':'待配置'}`;
   stat($('metrics'),[['月度输入词条',num(ready.reduce((n,f)=>n+Number(f.input_rows),0)),`${ready.length} 个月，原始行保留`],['跨月去重搜索词',num(o.counts.total),'按文本规范化去重'],['共享词库',num(o.library.total),'相同词只保存一份标签'],['待打标新词',num(o.counts.pending),'只对这些词调用模型']]);
-  stat($('library-metrics'),[['已入库搜索词',num(o.library.total),'模型结果及人工确认'],['待复核词',num(o.library.review),'疑似黑话或低置信度'],['已复用 / 已标注',num(Math.max(0,Number(o.counts.total)-Number(o.counts.pending))),'按跨月去重词计算'],['覆盖月份',String(ready.length),'同一词库跨月使用']]);
+  stat($('library-metrics'),[['已入库搜索词',num(o.library.total),'模型结果及人工确认'],['待复核词',num(o.library.review),'仅保留格式、指标或风险等问题'],['已复用 / 已标注',num(Math.max(0,Number(o.counts.total)-Number(o.counts.pending))),'按跨月去重词计算'],['覆盖月份',String(ready.length),'同一词库跨月使用']]);
   $('months').replaceChildren();if(!o.files.length)$('months').append(el('p','导入9、10、11月的 for_prompt.tsv 文件，月份自动从文件名识别。'));
   for(const f of o.files){const row=el('div',undefined,'month-row'),left=el('div'),right=el('div',undefined,'right');left.append(el('strong',f.month+' 月 Top词表'),el('small',f.name));const progress=el('div',undefined,'progress'),bar=el('i');bar.style.width=(f.state==='ready'?100:Number(f.imported_rows)/Number(f.input_rows)*100)+'%';progress.append(bar);left.append(progress);
     right.append(el('strong',f.state==='ready'?num(f.input_rows)+' 行':`入库 ${num(f.imported_rows)} / ${num(f.input_rows)}`),el('small',`${num(f.unique_words)} 个规范化词 · ${num(f.total_qv)} QV`),el('small',f.state==='ready'?`已标 ${num(f.tagged_words)} 词 · QV覆盖 ${pct(f.tagged_qv,f.total_qv)}`:f.error||'正在保存原始月度指标'));if(f.error)right.classList.add('error');row.append(left,right);$('months').append(row);}
@@ -37,7 +37,7 @@ function renderJobs(){
     else if(j.last_error)info.append(el('small','上次停止原因：'+j.last_error));
     if(['error','cancelled','paused'].includes(j.status))info.append(el('small',`${j.review_id?'复审进度已保存；继续仅处理本批尚未完成的词。':'进度已保存；从当前进度继续只处理未入库词，已有标签及待人工处理词均跳过。'}`));
     if(j.updated_at)info.append(el('small','最近更新：'+new Date(j.updated_at).toLocaleString('zh-CN')));
-    if(Number(j.review_count))info.append(el('small',`本任务保留 ${num(j.review_count)} 词待人工处理，可在词库筛选复核。`));
+    if(Number(j.review_count))info.append(el('small',`本任务曾产生 ${num(j.review_count)} 个待处理标记；当前待复核数量以共享词库为准。`));
     if(j.last_warning)info.append(el('small',j.last_warning));
     const actions=j.status==='paused'?[['resume','从当前进度继续'],['cancel','取消']]:['error','cancelled'].includes(j.status)?[['resume','从当前进度继续']]:['queued','running'].includes(j.status)?[['pause','暂停']]:[];
     for(const [act,label] of actions){const b=el('button',label);b.setAttribute('aria-label',label+'：'+j.id);b.onclick=()=>action(async()=>{b.disabled=true;try{await api('/jobs/'+j.id+'/action',{action:act});toast(act==='resume'?'已恢复当前任务，保留进度，仅处理未入库词':'任务状态已更新');overview.jobs=(await api('/jobs/progress')).jobs;renderJobs();action(refresh);}finally{b.disabled=false;}});buttons.append(b);}
