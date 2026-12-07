@@ -22,7 +22,9 @@ export function createBReviewUI({$,el,api,action,toast,table,stat,refresh,riskTe
   filter.onchange=()=>action(async()=>{view=filter.value;offset=0;await loadWords();});root.append(filter);
   const words=el('div',undefined,'table-wrap');words.id='b-review-words';root.append(words);
   const pages=el('div',undefined,'pagination'),total=el('span');total.id='b-review-total';pages.append(total,makeButton('上一页','b-review-prev',async()=>{offset=Math.max(0,offset-50);await loadWords();}),makeButton('下一页','b-review-next',async()=>{offset+=50;await loadWords();}));root.append(pages);
-  $('jobs').closest('section').before(root);await load();
+  $('jobs').closest('section').before(root);
+  const observer=new IntersectionObserver(entries=>{if(entries.some(entry=>entry.isIntersecting)){observer.disconnect();action(load);}}, {rootMargin:'240px'});
+  observer.observe(root);
  }
  async function start(mode){
   $('b-review-trial').disabled=true;$('b-review-all').disabled=true;
