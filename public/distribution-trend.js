@@ -3,6 +3,21 @@ const full=n=>Number(n||0).toLocaleString('zh-CN');
 const short=n=>new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1}).format(n);
 const make=(tag,text,cls)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node;};
 const svg=(tag,attrs={})=>{const node=document.createElementNS(svgNS,tag);for(const [key,value] of Object.entries(attrs))node.setAttribute(key,String(value));return node;};
+const colors=['#0072B2','#D55E00','#009E73','#7B4AB8','#B8860B','#CC4C7A','#008B8B','#8C564B','#2E4372','#6B8E23','#59636E'];
+const months=Array.from({length:11},(_,i)=>`2026-${String(i+1).padStart(2,'0')}`);
+
+function overviewChart(data,categories,names,metric,mode,focus,highlight){
+ const available=new Set(data.rows.map(r=>r.month)),byKey=new Map(data.rows.map(r=>[`${r.category}:${r.month}`,r]));
+ const series=categories.map((key,index)=>{const values=months.map(month=>Number(byKey.get(`${key}:${month}`)?.[metric]||0));const base=values[0];return {key,name:names[key]||key,color:colors[index%colors.length],values,base,plotted:mode==='index'&&base>0?values.map(value=>value/base*100):values};});
+ const valid=series.filter(s=>mode!=='index'||s.base>0),maximum=Math.max(1,...valid.flatMap(s=>s.plotted));
+ const wrap=make('div',undefined,'trend-overview'),plot=svg('svg',{viewBox:'0 0 620 310',role:'img','aria-label':`2026年1月至11月11个分类的${metric==='qv'?'搜索QV':'词条UV加总'}${mode==='index'?'相对变化':'原始数值'}折线图`});
+ const left=65,right=605,top=16,bottom=265;
+ for(let step=0;step<=4;step++){const y=bottom-(bottom-top)*step/4;plot.append(svg('line',{x1:left,y1:y,x2:right,y2:y,stroke:mode==='index'&&step===2?'#c6d2be':'#e7ece5','stroke-width':1}));const label=svg('text',{x:56,y:y+4,'text-anchor':'end',class:'trend-axis'});label.textContent=mode==='index'?`${Math.round(maximum*step/4)}`:short(maximum*step/4);plot.append(label);}
+ if(highlight&&months.includes(highlight)){const x=left+months.indexOf(highlight)*(right-left)/10;plot.append(svg('line',{x1:x,y1:top,x2:x,y2:bottom,stroke:'#b8c9b1','stroke-width':1.5,'stroke-dasharray':'4 4'}));}
+ for(let i=0;i<11;i++){const axis=svg('text',{x:left+i*(right-left)/10,y:293,'text-anchor':'middle',class:'trend-axis'});axis.textContent=`${i+1}月`;plot.append(axis);}
+ for(const s of valid){const faded=focus&&focus!==s.key,points=[];for(let i=0;i<11;i++){if(!available.has(months[i])){points.push(null);continue;}points.push([left+i*(right-left)/10,bottom-s.plotted[i]/maximum*(bottom-top)]);}let segment=[];const draw=()=>{if(segment.length>1)plot.append(svg('path',{d:segment.map(([x,y],i)=>`${i?'L':'M'}${x},${y}`).join(' '),fill:'none',stroke:s.color,'stroke-width':faded?1.5:2.8,'stroke-opacity':faded?.16:1,'stroke-linecap':'round','stroke-linejoin':'round'}));segment=[];};for(const point of points){if(point)segment.push(point);else draw();}draw();for(let i=0;i<11;i++){if(!points[i])continue;const [x,y]=points[i],dot=svg('circle',{cx:x,cy:y,r:faded?2:3.3,fill:s.color,opacity:faded?.18:1,tabindex:0,'aria-label':`${s.name} ${i+1}月 ${metric.toUpperCase()} ${full(s.values[i])}`});const title=svg('title');title.textContent=`${s.name} · 2026年${i+1}月 · ${metric.toUpperCase()} ${full(s.values[i])}${mode==='index'?` · 指数 ${s.plotted[i].toFixed(1)}`:''}`;dot.append(title);plot.append(dot);}}
+ wrap.append(plot);return {wrap,series};
+}
 
 function chart(rows,monthSet,category,metric,highlight){
  const title=metric==='qv'?'搜索 QV':'词条 UV 加总',color=metric==='qv'?'#577f55':'#5d789e';
@@ -34,21 +49,28 @@ function chart(rows,monthSet,category,metric,highlight){
 }
 
 export function createDistributionTrendUI({root,select,names,api}){
- let data=null,category='',highlight='',pending=null;
+ let data=null,category='',highlight='',pending=null,metric='qv',scale='absolute';
  function render(){
   if(!data)return;
   const available=new Set(data.rows.map(r=>r.month)),totals=new Map();
-  for(const row of data.rows)totals.set(row.category,(totals.get(row.category)||0)+Number(row.qv));
+  for(const row of data.rows)if(row.category!=='pending')totals.set(row.category,(totals.get(row.category)||0)+Number(row.qv));
   const categories=[...totals.keys()].sort((a,b)=>totals.get(b)-totals.get(a));
-  if(!categories.includes(category))category=categories[0]||'';
-  select.replaceChildren();for(const key of categories){const option=make('option',names[key]||key);option.value=key;select.append(option);}select.value=category;select.disabled=!category;
-  root.replaceChildren();if(!category){root.append(make('p','暂无 2026 年月度数据。'));return;}
-  const months=Array.from({length:11},(_,i)=>`2026-${String(i+1).padStart(2,'0')}`);
+  if(category&&!categories.includes(category))category='';
+  select.replaceChildren();const all=make('option',`全部 ${categories.length} 类`);all.value='';select.append(all);for(const key of categories){const option=make('option',names[key]||key);option.value=key;select.append(option);}select.value=category;select.disabled=!categories.length;
+  root.replaceChildren();if(!categories.length){root.append(make('p','暂无 2026 年月度分类数据。'));return;}
+  const controls=make('div',undefined,'trend-controls');
+  for(const [value,label] of [['qv','搜索 QV'],['uv','词条 UV 加总']]){const button=make('button',label,metric===value?'active':'');button.type='button';button.setAttribute('aria-pressed',String(metric===value));button.onclick=()=>{metric=value;render();};controls.append(button);}
+  const divider=make('span','·','trend-divider');controls.append(divider);
+  for(const [value,label] of [['absolute','原始数值'],['index','1月=100']]){const button=make('button',label,scale===value?'active':'');button.type='button';button.setAttribute('aria-pressed',String(scale===value));button.onclick=()=>{scale=value;render();};controls.append(button);}
+  root.append(controls);
+  const {wrap,series}=overviewChart(data,categories,names,metric,scale,category,highlight);root.append(wrap);
+  const legend=make('div',undefined,'trend-legend');for(const item of series){const button=make('button',undefined,`trend-legend-item${category===item.key?' active':''}`);button.type='button';button.title=`${item.name}：点击${category===item.key?'取消聚焦':'聚焦曲线并查看明细'}`;button.onclick=()=>{category=category===item.key?'':item.key;render();};const swatch=make('span',undefined,'trend-swatch');swatch.style.background=item.color;const label=make('span',item.name,'trend-legend-label'),start=item.values[0],end=item.values[10],change=start?((end/start-1)*100):null;const delta=make('strong',change===null?'—':`${change>=0?'↑':'↓'}${Math.abs(change).toFixed(1)}%`,change===null?'':change>=0?'trend-up':'trend-down');button.append(swatch,label,delta);legend.append(button);}root.append(legend);
+  if(scale==='index'&&series.some(item=>!item.base))root.append(make('p','1月为 0 的分类无法计算相对指数，图中暂不绘制该线。','trend-note'));
+  if(!category)return;
   const monthly=months.map(month=>data.rows.find(r=>r.month===month&&r.category===category));
-  const charts=make('div',undefined,'trend-charts');charts.append(chart(monthly,available,names[category]||category,'qv',highlight),chart(monthly,available,names[category]||category,'uv',highlight));root.append(charts);
-  const details=make('details',undefined,'trend-details'),summary=make('summary','查看每月准确数值'),table=make('table');
-  const head=make('thead'),header=make('tr');for(const name of ['月份','搜索 QV','词条 UV 加总','词条行数'])header.append(make('th',name));head.append(header);table.append(head);
-  const body=make('tbody');for(let i=0;i<11;i++){const row=make('tr'),values=[`${i+1}月`,available.has(months[i])?full(monthly[i]?.qv):'未导入',available.has(months[i])?full(monthly[i]?.uv):'未导入',available.has(months[i])?full(monthly[i]?.rows):'未导入'];for(const value of values)row.append(make('td',value));body.append(row);}table.append(body);details.append(summary,table);root.append(details);
+  const details=make('details',undefined,'trend-details'),summary=make('summary',`查看 ${names[category]||category} 的单独曲线与每月数值`),charts=make('div',undefined,'trend-charts');charts.append(chart(monthly,available,names[category]||category,'qv',highlight),chart(monthly,available,names[category]||category,'uv',highlight));details.append(summary,charts);
+  const table=make('table'),head=make('thead'),header=make('tr');for(const name of ['月份','搜索 QV','词条 UV 加总','词条行数'])header.append(make('th',name));head.append(header);table.append(head);
+  const body=make('tbody');for(let i=0;i<11;i++){const row=make('tr'),values=[`${i+1}月`,available.has(months[i])?full(monthly[i]?.qv):'未导入',available.has(months[i])?full(monthly[i]?.uv):'未导入',available.has(months[i])?full(monthly[i]?.rows):'未导入'];for(const value of values)row.append(make('td',value));body.append(row);}table.append(body);details.append(table);root.append(details);
  }
  async function load(){
   try{const cached=JSON.parse(localStorage.getItem('studio-distribution-trend-2026'));if(cached?.rows){data=cached;render();}}catch{}
