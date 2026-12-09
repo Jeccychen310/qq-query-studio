@@ -1,4 +1,5 @@
 import express from 'express';
+import {guestRoutes} from './guest.mjs';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
 import { createHash,createHmac,randomUUID,timingSafeEqual } from 'node:crypto';
@@ -31,6 +32,8 @@ export function createApp(db,options={}) {
   function authed(req){const token=(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('qs_session='))?.slice(11);if(!token)return false;const [expiry,signature]=token.split('.');return Number(expiry)>Date.now()&&!!signature&&safeEqual(sign(expiry),signature);}
   app.get('/api/health',async(req,res)=>{try{await db.query('SELECT 1');res.json({ok:true});}catch{res.status(503).json({ok:false});}});
   app.use('/api',(req,res,next)=>{if(!['GET','HEAD','OPTIONS'].includes(req.method)&&req.get('origin')&&new URL(req.get('origin')).host!==req.get('host'))return res.status(403).json({error:'请求来源不匹配'});next();});
+  app.use('/api',(req,res,next)=>{res.set('Cache-Control','no-store');next();});
+  app.use('/api/guest',guestRoutes(db));
   app.get('/api/session',(req,res)=>res.json({authenticated:authed(req),local:!prod}));
   app.post('/api/login',rateLimit({windowMs:15*60*1000,limit:15,standardHeaders:'draft-8',legacyHeaders:false}), (req,res)=>{
     if(typeof req.body?.password!=='string'||!safeEqual(req.body.password,password))return res.status(401).json({error:'访问口令不正确'});
