@@ -74,9 +74,8 @@ export function createDistributionTrendUI({root,select,names,api}){
   const body=make('tbody');for(let i=0;i<11;i++){const row=make('tr'),values=[`${i+1}月`,available.has(months[i])?full(monthly[i]?.qv):'未导入',available.has(months[i])?full(monthly[i]?.uv):'未导入',available.has(months[i])?full(monthly[i]?.rows):'未导入'];for(const value of values)row.append(make('td',value));body.append(row);}table.append(body);details.append(table);root.append(details);
  }
  async function load(){
-  try{const cached=JSON.parse(localStorage.getItem('studio-distribution-trend-2026'));if(cached?.rows){data=cached;render();}}catch{}
   if(pending)return pending;
-  pending=api('/distribution/trend?year=2026').then(result=>{data=result;try{localStorage.setItem('studio-distribution-trend-2026',JSON.stringify(result));}catch{}render();}).catch(error=>{if(!data)root.replaceChildren(make('p',`趋势加载失败：${error.message}`));}).finally(()=>{pending=null;});
+  pending=api('/distribution/trend?year=2026').then(result=>{data=result;render();}).catch(error=>{if(!data)root.replaceChildren(make('p',`趋势加载失败：${error.message}`));}).finally(()=>{pending=null;});
   return pending;
  }
  select.addEventListener('change',()=>{category=select.value;render();});

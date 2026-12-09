@@ -1,5 +1,6 @@
+import {guest,masked} from './guest-view.js';
 import {CATEGORY_NAMES} from './taxonomy-v24.js';
-const n=v=>Number(v||0).toLocaleString('zh-CN');
+const n=v=>guest&&v==null?masked:Number(v||0).toLocaleString('zh-CN');
 const strata=['风险评估异常','已有风险线索','含义或分类待确认','普通词高频段','普通词长尾段'];
 export function createBReviewUI({$,el,api,action,toast,table,stat,refresh,riskText,editRisk,showHistory}){
  let root,data=null,offset=0,view='changed',loading=false,request=0;
@@ -40,7 +41,7 @@ export function createBReviewUI({$,el,api,action,toast,table,stat,refresh,riskTe
    $('b-review-note').textContent=r?`分层范围：${r.strata.map(s=>strata[s.stratum]+' '+n(s.count)+' 词').join('；')}。${r.jobs[0]?.status==='error'?'任务已中断，请在处理记录中从当前进度继续。':''}`:'先分层试审 100 词，核对后继续剩余范围。';
    $('b-review-groups').replaceChildren();for(const g of r?.groups||[]){const box=el('div',undefined,'insight-card');box.append(el('strong','B → '+g.category+' '+CATEGORY_NAMES[g.category]),el('p',n(g.count)+' 词 · '+n(g.qv)+' QV'));$('b-review-groups').append(box);}
    if(r)$('b-review-note').textContent+=` 复审前风险评估异常 ${n(r.risks.before_unassessed)} 词；已复审结果中风险评估异常 ${n(r.risk_unassessed)} 词。`;
-   await loadWords();
+   await loadWords();if(guest){$('b-review-note').textContent='登录后可查看工作区的完整复审结果。';$('b-review-total').textContent='复审历史已隐藏';}
   }finally{loading=false;}
  }
  async function loadWords(){
